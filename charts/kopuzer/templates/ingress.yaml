@@ -1,0 +1,71 @@
+{{- if .Values.ingress.grpc.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "kopuzer.fullname" . }}-grpc
+  labels:
+    {{- include "kopuzer.labels" . | nindent 4 }}
+  {{- with .Values.ingress.grpc.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.ingress.grpc.className }}
+  ingressClassName: {{ .Values.ingress.grpc.className }}
+  {{- end }}
+  {{- if .Values.ingress.grpc.tls }}
+  tls:
+    {{- toYaml .Values.ingress.grpc.tls | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.ingress.grpc.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: {{ include "kopuzer.fullname" $ }}
+                port:
+                  name: grpc
+          {{- end }}
+    {{- end }}
+{{- end }}
+---
+{{- if .Values.ingress.http.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "kopuzer.fullname" . }}-http
+  labels:
+    {{- include "kopuzer.labels" . | nindent 4 }}
+  {{- with .Values.ingress.http.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.ingress.http.className }}
+  ingressClassName: {{ .Values.ingress.http.className }}
+  {{- end }}
+  {{- if .Values.ingress.http.tls }}
+  tls:
+    {{- toYaml .Values.ingress.http.tls | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.ingress.http.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: {{ include "kopuzer.fullname" $ }}
+                port:
+                  name: http
+          {{- end }}
+    {{- end }}
+{{- end }}

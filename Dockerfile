@@ -1,0 +1,38 @@
+# syntax=docker/dockerfile:1.7
+
+FROM rust:1.88-slim-bookworm AS builder
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libssl-dev \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock* ./
+COPY crates ./crates
+
+RUN cargo build --release --bin kopuzer
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libssl3 \
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home kopuzer
+
+COPY --from=builder /app/target/release/kopuzer /usr/local/bin/kopuzer
+
+USER kopuzer
+ENV KOPUZER_GRPC_ADDR=0.0.0.0:50051 \
+    KOPUZER_HTTP_ADDR=0.0.0.0:8080 \
+    OTEL_ENABLED=false \
+    PROMETHEUS_METRICS_ENABLED=false
+
+EXPOSE 50051 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
+
+ENTRYPOINT ["/usr/local/bin/kopuzer"]

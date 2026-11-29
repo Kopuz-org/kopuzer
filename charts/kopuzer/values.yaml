@@ -1,0 +1,124 @@
+replicaCount: 2
+
+image:
+  repository: kopuz/kopuzer
+  pullPolicy: IfNotPresent
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automount: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  fsGroup: 10001
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  grpcPort: 50051
+  httpPort: 8080
+
+ingress:
+  grpc:
+    enabled: false
+    className: nginx
+    annotations:
+      nginx.ingress.kubernetes.io/backend-protocol: "GRPC"
+    hosts:
+      - host: grpc.kopuz.example.com
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+  http:
+    enabled: false
+    className: nginx
+    annotations: {}
+    hosts:
+      - host: auth.kopuz.example.com
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 1000m
+    memory: 512Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 75
+
+# Provide an existing Kubernetes Secret name to avoid storing credentials in values.yaml.
+existingSecret: ""
+
+config:
+  trustProxyHeaders: true
+  logJson: true
+  jwtIssuer: kopuzer
+  jwtAccessTtlSecs: 900
+  jwtRefreshTtlSecs: 2592000
+  rateLimit:
+    maxLoginAttempts: 3
+    cooldownSecs: 3600
+  passkeys:
+    enabled: true
+    rpId: kopuz.example.com
+    rpOrigin: https://auth.kopuz.example.com
+    rpName: Kopuz
+  telemetry:
+    # OpenTelemetry is OFF by default; enable to export OTLP traces/metrics to Grafana/Tempo/Prometheus.
+    otelEnabled: false
+    otlpEndpoint: http://otel-collector.observability.svc.cluster.local:4317
+    serviceName: kopuzer
+    prometheusMetricsEnabled: false
+
+# Secret values used when `existingSecret` is empty.
+secrets:
+  databaseUrl: "postgres://kopuzer:kopuzer@postgres:5432/kopuzer"
+  redisUrl: "redis://redis:6379"
+  jwtSecret: ""
+  oauth:
+    googleClientId: ""
+    googleClientSecret: ""
+    googleExtraClientIds: ""
+    appleClientId: ""
+    appleExtraClientIds: ""
+    appleTeamId: ""
+    appleKeyId: ""
+    applePrivateKeyPem: ""
+    facebookAppId: ""
+    facebookAppSecret: ""
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

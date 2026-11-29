@@ -1,0 +1,125 @@
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use kopuzer_proto::FILE_DESCRIPTOR_SET;
+use kopuzer_proto::v1::auth_service_server::AuthServiceServer;
+use kopuzer_proto::v1::jam_service_server::JamServiceServer;
+use kopuzer_proto::v1::remote_control_service_server::RemoteControlServiceServer;
+use kopuzer_proto::v1::sync_service_server::SyncServiceServer;
+use tonic::transport::Server;
+
+use kopuzer_server::auth::oauth::OAuthVerifier;
+use kopuzer_server::auth::passkey::PasskeyService;
+use kopuzer_server::config::Config;
+use kopuzer_server::db::Database;
+use kopuzer_server::grpc::AppState;
+use kopuzer_server::grpc::auth::AuthGrpc;
+use kopuzer_server::grpc::jam::JamGrpc;
+use kopuzer_server::grpc::remote::RemoteGrpc;
+use kopuzer_server::grpc::sync::SyncGrpc;
+use kopuzer_server::redis_store::RedisStore;
+use kopuzer_server::telemetry::Metrics;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let config = Arc::new(Config::from_env()?);
+    let _telemetry = kopuzer_server::telemetry::init(&config.telemetry)?;
+
+    tracing::info!(
+        grpc = %config.grpc_addr,
+        http = %config.http_addr,
+        otel_enabled = config.telemetry.otel_enabled,
+        passkeys_enabled = config.passkey.enabled,
+        rate_limit_attempts = config.rate_limit.max_login_attempts,
+        rate_limit_cooldown_secs = config.rate_limit.cooldown_secs,
+        "starting kopuzer"
+    );
+
+    let db = Database::connect(&config.database_url).await?;
+    db.migrate().await?;
+    let redis = RedisStore::connect(&config.redis_url, config.rate_limit.clone()).await?;
+    redis.ping().await?;
+
+    let oauth = OAuthVerifier::new(config.oauth.clone())?;
+    let passkeys = PasskeyService::new(&config.passkey)?;
+    let metrics = Arc::new(Metrics::new()?);
+
+    let state = AppState {
+        config: Arc::clone(&config),
+        db,
+        redis,
+        oauth,
+        passkeys,
+        metrics,
+    };
+
+    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<AuthServiceServer<AuthGrpc>>()
+        .await;
+    health_reporter
+        .set_serving::<SyncServiceServer<SyncGrpc>>()
+        .await;
+    health_reporter
+        .set_serving::<RemoteControlServiceServer<RemoteGrpc>>()
+        .await;
+    health_reporter
+        .set_serving::<JamServiceServer<JamGrpc>>()
+        .await;
+
+    let reflection = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(FILE_DESCRIPTOR_SET)
+        .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET)
+        .build_v1()
+        .context("failed to build gRPC reflection service")?;
+
+    let grpc_server = Server::builder()
+        .add_service(health_service)
+        .add_service(reflection)
+        .add_service(AuthServiceServer::new(AuthGrpc::new(state.clone())))
+        .add_service(SyncServiceServer::new(SyncGrpc::new(state.clone())))
+        .add_service(RemoteControlServiceServer::new(RemoteGrpc::new(
+            state.clone(),
+        )))
+        .add_service(JamServiceServer::new(JamGrpc::new(state.clone())))
+        .serve_with_shutdown(config.grpc_addr, shutdown_signal());
+
+    let http_router = kopuzer_server::http::router(state);
+    let http_listener = tokio::net::TcpListener::bind(config.http_addr)
+        .await
+        .with_context(|| format!("failed to bind HTTP address {}", config.http_addr))?;
+    let http_server =
+        axum::serve(http_listener, http_router).with_graceful_shutdown(shutdown_signal());
+
+    tokio::try_join!(
+        async { grpc_server.await.context("gRPC server error") },
+        async { http_server.await.context("HTTP server error") },
+    )?;
+
+    tracing::info!("kopuzer stopped cleanly");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    tracing::info!("shutdown signal received");
+}

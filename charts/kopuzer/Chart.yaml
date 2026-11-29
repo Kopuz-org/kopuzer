@@ -1,0 +1,15 @@
+apiVersion: v2
+name: kopuzer
+description: Central gRPC sync, remote control, and Jam listening hub for Kopuz
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/Kopuz-org/kopuzer
+sources:
+  - https://github.com/Kopuz-org/kopuzer
+keywords:
+  - kopuz
+  - music
+  - grpc
+  - sync
+  - jam

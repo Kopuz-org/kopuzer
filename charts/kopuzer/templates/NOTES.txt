@@ -1,0 +1,9 @@
+Kopuzer has been deployed!
+
+gRPC Service: {{ include "kopuzer.fullname" . }}:{{ .Values.service.grpcPort }}
+HTTP Service: {{ include "kopuzer.fullname" . }}:{{ .Values.service.httpPort }} (/healthz, /readyz, /metrics, /oauth/{provider}/callback)
+
+To enable OpenTelemetry + Grafana observability, set:
+  --set config.telemetry.otelEnabled=true
+  --set config.telemetry.prometheusMetricsEnabled=true
+  --set config.telemetry.otlpEndpoint=http://<otel-collector>:4317

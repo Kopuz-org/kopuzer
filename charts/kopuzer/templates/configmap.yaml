@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kopuzer.fullname" . }}
+  labels:
+    {{- include "kopuzer.labels" . | nindent 4 }}
+data:
+  KOPUZER_GRPC_ADDR: "0.0.0.0:50051"
+  KOPUZER_HTTP_ADDR: "0.0.0.0:8080"
+  TRUST_PROXY_HEADERS: {{ .Values.config.trustProxyHeaders | quote }}
+  LOG_JSON: {{ .Values.config.logJson | quote }}
+  JWT_ISSUER: {{ .Values.config.jwtIssuer | quote }}
+  JWT_ACCESS_TTL_SECS: {{ .Values.config.jwtAccessTtlSecs | quote }}
+  JWT_REFRESH_TTL_SECS: {{ .Values.config.jwtRefreshTtlSecs | quote }}
+  RATE_LIMIT_MAX_LOGIN_ATTEMPTS: {{ .Values.config.rateLimit.maxLoginAttempts | quote }}
+  RATE_LIMIT_COOLDOWN_SECS: {{ .Values.config.rateLimit.cooldownSecs | quote }}
+  PASSKEYS_ENABLED: {{ .Values.config.passkeys.enabled | quote }}
+  WEBAUTHN_RP_ID: {{ .Values.config.passkeys.rpId | quote }}
+  WEBAUTHN_RP_ORIGIN: {{ .Values.config.passkeys.rpOrigin | quote }}
+  WEBAUTHN_RP_NAME: {{ .Values.config.passkeys.rpName | quote }}
+  OTEL_ENABLED: {{ .Values.config.telemetry.otelEnabled | quote }}
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.config.telemetry.otlpEndpoint | quote }}
+  OTEL_SERVICE_NAME: {{ .Values.config.telemetry.serviceName | quote }}
+  PROMETHEUS_METRICS_ENABLED: {{ .Values.config.telemetry.prometheusMetricsEnabled | quote }}

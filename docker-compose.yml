@@ -1,0 +1,119 @@
+services:
+  kopuzer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kopuz/kopuzer:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam)
+      - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks)
+    environment:
+      KOPUZER_GRPC_ADDR: 0.0.0.0:50051
+      KOPUZER_HTTP_ADDR: 0.0.0.0:8080
+      DATABASE_URL: postgres://kopuzer:${POSTGRES_PASSWORD:-kopuzer}@postgres:5432/kopuzer
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-change-me-to-at-least-32-random-characters-in-prod}
+      JWT_ISSUER: ${JWT_ISSUER:-kopuzer}
+      RATE_LIMIT_MAX_LOGIN_ATTEMPTS: ${RATE_LIMIT_MAX_LOGIN_ATTEMPTS:-3}
+      RATE_LIMIT_COOLDOWN_SECS: ${RATE_LIMIT_COOLDOWN_SECS:-3600}
+      # OAuth providers (optional; omit to disable)
+      OAUTH_GOOGLE_CLIENT_ID: ${OAUTH_GOOGLE_CLIENT_ID:-}
+      OAUTH_GOOGLE_CLIENT_SECRET: ${OAUTH_GOOGLE_CLIENT_SECRET:-}
+      OAUTH_GOOGLE_EXTRA_CLIENT_IDS: ${OAUTH_GOOGLE_EXTRA_CLIENT_IDS:-}
+      OAUTH_APPLE_CLIENT_ID: ${OAUTH_APPLE_CLIENT_ID:-}
+      OAUTH_APPLE_EXTRA_CLIENT_IDS: ${OAUTH_APPLE_EXTRA_CLIENT_IDS:-}
+      OAUTH_APPLE_TEAM_ID: ${OAUTH_APPLE_TEAM_ID:-}
+      OAUTH_APPLE_KEY_ID: ${OAUTH_APPLE_KEY_ID:-}
+      OAUTH_APPLE_PRIVATE_KEY_PEM: ${OAUTH_APPLE_PRIVATE_KEY_PEM:-}
+      OAUTH_FACEBOOK_APP_ID: ${OAUTH_FACEBOOK_APP_ID:-}
+      OAUTH_FACEBOOK_APP_SECRET: ${OAUTH_FACEBOOK_APP_SECRET:-}
+      # Optional WebAuthn / Passkeys
+      PASSKEYS_ENABLED: ${PASSKEYS_ENABLED:-true}
+      WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-localhost}
+      WEBAUTHN_RP_ORIGIN: ${WEBAUTHN_RP_ORIGIN:-http://localhost:8080}
+      WEBAUTHN_RP_NAME: ${WEBAUTHN_RP_NAME:-Kopuz}
+      # Telemetry (default OFF; enable with OTEL_ENABLED=true and `--profile telemetry`)
+      OTEL_ENABLED: ${OTEL_ENABLED:-false}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-kopuzer}
+      PROMETHEUS_METRICS_ENABLED: ${PROMETHEUS_METRICS_ENABLED:-false}
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: kopuzer
+      POSTGRES_USER: kopuzer
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kopuzer}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kopuzer -d kopuzer"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Optional telemetry stack: start with `OTEL_ENABLED=true PROMETHEUS_METRICS_ENABLED=true docker compose --profile telemetry up`
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.120.0
+    profiles: ["telemetry"]
+    restart: unless-stopped
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    volumes:
+      - ./deploy/otel-collector-config.yaml:/etc/otel-collector-config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+
+  tempo:
+    image: grafana/tempo:2.7.2
+    profiles: ["telemetry"]
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./deploy/tempo.yaml:/etc/tempo.yaml:ro
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    profiles: ["telemetry"]
+    restart: unless-stopped
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    profiles: ["telemetry"]
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+    volumes:
+      - ./deploy/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+
+volumes:
+  postgres_data:
+  redis_data:
+  grafana_data:
