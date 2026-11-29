@@ -2,6 +2,8 @@
 
 Central Protobuf + gRPC hub for [Kopuz](https://github.com/Kopuz-org/kopuz): end-to-end encrypted cross-device sync, anywhere remote control (phone <-> desktop), and Listen-Together Jam rooms.
 
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural specification (wire contracts, auth & OAuth email-linking invariants, Redis rate limiter, E2EE sync model, Jam clock sync, schema, and telemetry).
+
 ## Features
 
 - **Protobuf + gRPC (`kopuzer-proto`):** Typed `tonic` + `prost` services compiled with pure-Rust `protox` (no system `protoc` needed), with gRPC reflection and standard gRPC health checks.

@@ -3,6 +3,9 @@ name: Docker Publish
 on:
   push:
     branches: [master, main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
     tags:
       - "v*"
   workflow_dispatch:
