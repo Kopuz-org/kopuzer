@@ -17,6 +17,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+result_large_err = "allow"
 
 [workspace.dependencies]
 kopuzer-proto = { path = "crates/kopuzer-proto" }
