@@ -43,6 +43,19 @@ pub struct OnlineDevicePresence {
     pub last_heartbeat_unix_ms: i64,
 }
 
+/// A device connected to a Jam room's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JamPresence {
+    pub user_id: String,
+    pub display_name: String,
+    pub device_id: String,
+    pub is_host: bool,
+    pub joined_at_unix_ms: i64,
+}
+
+/// Jam membership outlives a crashed replica by at most this long; every join refreshes it.
+const JAM_MEMBERS_TTL_SECS: i64 = 12 * 60 * 60;
+
 #[derive(Clone)]
 pub struct RedisStore {
     client: redis::Client,
@@ -190,6 +203,33 @@ impl RedisStore {
         Ok(devices)
     }
 
+    pub async fn add_jam_member(&self, room_id: &str, member: &JamPresence) -> Result<()> {
+        let mut conn = self.conn.clone();
+        let key = jam_members_key(room_id);
+        let encoded = serde_json::to_string(member)?;
+        let _: () = conn.hset(&key, &member.device_id, encoded).await?;
+        let _: () = conn.expire(&key, JAM_MEMBERS_TTL_SECS).await?;
+        Ok(())
+    }
+
+    pub async fn remove_jam_member(&self, room_id: &str, device_id: &str) -> Result<()> {
+        let mut conn = self.conn.clone();
+        let _: usize = conn.hdel(jam_members_key(room_id), device_id).await?;
+        Ok(())
+    }
+
+    /// Everyone connected to the room, earliest joiner first.
+    pub async fn list_jam_members(&self, room_id: &str) -> Result<Vec<JamPresence>> {
+        let mut conn = self.conn.clone();
+        let raw: Vec<String> = conn.hvals(jam_members_key(room_id)).await?;
+        let mut members: Vec<JamPresence> = raw
+            .iter()
+            .filter_map(|s| serde_json::from_str(s).ok())
+            .collect();
+        members.sort_by_key(|m| m.joined_at_unix_ms);
+        Ok(members)
+    }
+
     pub async fn publish(&self, channel: &str, payload: &str) -> Result<usize> {
         let mut conn = self.conn.clone();
         let subscribers: usize = conn.publish(channel, payload).await?;
@@ -207,4 +247,8 @@ pub fn remote_device_channel(user_id: &str, device_id: &str) -> String {
 
 pub fn jam_room_channel(room_id: &str) -> String {
     format!("kopuzer:jam:{room_id}")
+}
+
+fn jam_members_key(room_id: &str) -> String {
+    format!("kopuzer:jam_members:{room_id}")
 }

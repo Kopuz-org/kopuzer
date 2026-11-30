@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::db::{JamRoomRow, StoredJamState, StoredJamTrack};
 use crate::grpc::AppState;
-use crate::redis_store::jam_room_channel;
+use crate::redis_store::{JamPresence, jam_room_channel};
 
 const INVITE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -48,6 +48,31 @@ pub struct JamGrpc {
 impl JamGrpc {
     pub fn new(state: AppState) -> Self {
         Self { state }
+    }
+
+    /// The devices connected to the room right now. A Redis failure drops the list, not the request.
+    async fn members(&self, room_id: Uuid) -> Vec<JamMember> {
+        load_members(&self.state, room_id).await
+    }
+}
+
+async fn load_members(state: &AppState, room_id: Uuid) -> Vec<JamMember> {
+    match state.redis.list_jam_members(&room_id.to_string()).await {
+        Ok(members) => members.into_iter().map(presence_to_proto).collect(),
+        Err(error) => {
+            tracing::warn!(%error, %room_id, "failed to list jam members");
+            Vec::new()
+        }
+    }
+}
+
+fn presence_to_proto(p: JamPresence) -> JamMember {
+    JamMember {
+        user_id: p.user_id,
+        display_name: p.display_name,
+        device_id: p.device_id,
+        is_host: p.is_host,
+        joined_at_unix_ms: p.joined_at_unix_ms,
     }
 }
 
@@ -126,7 +151,8 @@ impl JamService for JamGrpc {
             .await
             .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::not_found("jam room not found"))?;
-        Ok(Response::new(room_row_to_proto(&row, Vec::new())))
+        let members = self.members(row.id).await;
+        Ok(Response::new(room_row_to_proto(&row, members)))
     }
 
     async fn leave_room(
@@ -136,6 +162,14 @@ impl JamService for JamGrpc {
         let auth = self.state.authenticate(&request)?;
         let req = request.into_inner();
         if let Ok(room_id) = Uuid::parse_str(req.room_id.trim()) {
+            if let Err(error) = self
+                .state
+                .redis
+                .remove_jam_member(&room_id.to_string(), &auth.device_id)
+                .await
+            {
+                tracing::warn!(%error, %room_id, "failed to remove jam member");
+            }
             let msg = JamBroadcast::MemberLeft {
                 user_id: auth.user_id.to_string(),
             };
@@ -164,7 +198,8 @@ impl JamService for JamGrpc {
             .await
             .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::not_found("jam room not found"))?;
-        Ok(Response::new(room_row_to_proto(&row, Vec::new())))
+        let members = self.members(room_id).await;
+        Ok(Response::new(room_row_to_proto(&row, members)))
     }
 
     #[tracing::instrument(skip(self, request))]
@@ -230,24 +265,36 @@ impl JamService for JamGrpc {
             state.metrics.active_jam_members.inc();
 
             let joined_at = Utc::now().timestamp_millis();
-            let member = JamMember {
+            let room_key = room_id.to_string();
+            let presence = JamPresence {
                 user_id: user.id.to_string(),
                 display_name: user.display_name.clone(),
                 device_id: device_id.clone(),
                 is_host,
                 joined_at_unix_ms: joined_at,
             };
+            // Registered before the snapshot, so a late joiner sees everyone already here and itself.
+            let mut members = match state.redis.add_jam_member(&room_key, &presence).await {
+                Ok(()) => load_members(&state, room_id).await,
+                Err(error) => {
+                    tracing::warn!(%error, %room_id, "failed to register jam member");
+                    Vec::new()
+                }
+            };
+            if !members.iter().any(|m| m.device_id == device_id) {
+                members.push(presence_to_proto(presence));
+            }
             if tx
                 .send(Ok(JamServerFrame {
                     payload: Some(jam_server_frame::Payload::RoomSnapshot(room_row_to_proto(
-                        &room,
-                        vec![member],
+                        &room, members,
                     ))),
                 }))
                 .await
                 .is_err()
             {
                 state.metrics.active_jam_members.dec();
+                let _ = state.redis.remove_jam_member(&room_key, &device_id).await;
                 return;
             }
 
@@ -398,6 +445,9 @@ impl JamService for JamGrpc {
             }
 
             state.metrics.active_jam_members.dec();
+            if let Err(error) = state.redis.remove_jam_member(&room_key, &device_id).await {
+                tracing::warn!(%error, %room_id, "failed to remove jam member");
+            }
             if let Ok(json) = serde_json::to_string(&JamBroadcast::MemberLeft {
                 user_id: user.id.to_string(),
             }) {
