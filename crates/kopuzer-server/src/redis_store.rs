@@ -26,6 +26,26 @@ local ttl = redis.call('TTL', key)
 return { current, ttl }
 "#;
 
+const REMOVE_ONLINE_IF_CONN_LUA: &str = r#"
+local key = KEYS[1]
+local index_key = KEYS[2]
+local device_id = ARGV[1]
+local conn_id = ARGV[2]
+
+local raw = redis.call('GET', key)
+if not raw then
+    redis.call('SREM', index_key, device_id)
+    return 0
+end
+local ok, parsed = pcall(cjson.decode, raw)
+if not ok or not parsed['connection_id'] or parsed['connection_id'] == '' or parsed['connection_id'] == conn_id then
+    redis.call('DEL', key)
+    redis.call('SREM', index_key, device_id)
+    return 1
+end
+return 0
+"#;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateLimitStatus {
     Allowed { remaining: u32 },
@@ -41,6 +61,8 @@ pub struct OnlineDevicePresence {
     pub state_ciphertext: Vec<u8>,
     pub state_nonce: Vec<u8>,
     pub last_heartbeat_unix_ms: i64,
+    #[serde(default)]
+    pub connection_id: String,
 }
 
 #[derive(Clone)]
@@ -170,6 +192,28 @@ impl RedisStore {
         let _: usize = conn.del(&key).await?;
         let _: usize = conn.srem(&index_key, device_id).await?;
         Ok(())
+    }
+
+    /// Remove online presence only if Redis still holds `connection_id`, so a
+    /// closing tunnel never wipes a newer reconnect for the same device.
+    pub async fn remove_online_device_if_connection(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        connection_id: &str,
+    ) -> Result<bool> {
+        let mut conn = self.conn.clone();
+        let key = format!("kopuzer:online:{user_id}:{device_id}");
+        let index_key = format!("kopuzer:online_set:{user_id}");
+        let script = Script::new(REMOVE_ONLINE_IF_CONN_LUA);
+        let removed: i32 = script
+            .key(&key)
+            .key(&index_key)
+            .arg(device_id)
+            .arg(connection_id)
+            .invoke_async(&mut conn)
+            .await?;
+        Ok(removed != 0)
     }
 
     pub async fn list_online_devices(&self, user_id: &str) -> Result<Vec<OnlineDevicePresence>> {
