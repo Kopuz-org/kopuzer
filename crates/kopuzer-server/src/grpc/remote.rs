@@ -97,8 +97,17 @@ impl RemoteControlService for RemoteGrpc {
             };
             match first.payload {
                 Some(device_tunnel_frame::Payload::Hello(hello)) => {
-                    if !hello.device_id.trim().is_empty() {
-                        presence.device_id = hello.device_id.trim().to_string();
+                    let claimed = hello.device_id.trim();
+                    if !claimed.is_empty() {
+                        if !auth.device_id.is_empty() && claimed != auth.device_id {
+                            let _ = tx
+                                .send(Err(Status::permission_denied(
+                                    "hello device_id does not match authenticated device",
+                                )))
+                                .await;
+                            return;
+                        }
+                        presence.device_id = claimed.to_string();
                     }
                     presence.name = hello.name;
                     presence.platform = hello.platform;
@@ -290,11 +299,11 @@ impl RemoteControlService for RemoteGrpc {
         let user_id_str = auth.user_id.to_string();
         if !from_device_id.is_empty() {
             let sender_key = command_sender_key(&user_id_str, &command_id);
-            let _ = self
-                .state
+            self.state
                 .redis
                 .set_ephemeral(&sender_key, &from_device_id, COMMAND_ACK_TTL)
-                .await;
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
         }
         let wire = WireRemoteMessage::Command(WireRelayedCommand {
             command_id: command_id.clone(),
