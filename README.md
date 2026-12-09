@@ -61,10 +61,6 @@ helm upgrade kopuzer ./charts/kopuzer \
   --set serviceMonitor.enabled=true
 ```
 
-## Docker Hub Publishing
-
-Set repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` in GitHub Actions to publish multi-arch (`linux/amd64`, `linux/arm64`) images automatically via `.github/workflows/docker.yml`.
-
 ## Local Development
 
 ```bash

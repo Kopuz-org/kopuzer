@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: kopuz/kopuzer:latest
+    image: ghcr.io/kopuz/kopuzer:latest
     restart: unless-stopped
     depends_on:
       postgres:

@@ -1,7 +1,7 @@
 replicaCount: 2
 
 image:
-  repository: kopuz/kopuzer
+  repository: ghcr.io/kopuz/kopuzer
   pullPolicy: IfNotPresent
   tag: ""
 
