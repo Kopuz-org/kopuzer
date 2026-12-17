@@ -132,17 +132,17 @@ The server stores and orders encrypted records without inspecting or decrypting 
 - **Live fanout:** Accepted ops are published to Redis channel `kopuzer:sync:{user_id}`. Connected `WatchOps` streams first replay missed backlog from PostgreSQL (`server_seq > since_server_seq`), then stream live Redis Pub/Sub events while filtering out echoes from the same `device_id`.
 - **Snapshots:** `PutSnapshot` / `GetSnapshot` store one latest E2EE checkpoint per `(user_id, kind)` (for example compacted library state or cross-device queue handoff).
 
-### Client-Side Conflict-Free Merge Guidelines
+### Namespaces Kopuz Sends
 
-Clients encrypt structured CRDT ops per namespace so offline edits from desktop and mobile merge without data loss:
+Kopuz encrypts each op with AES-256-GCM under a key derived from the account key, which only devices holding the recovery code have. These are the namespaces it sends today:
 
-| Namespace | Merge Strategy | Guarantee |
-| --------- | -------------- | --------- |
-| `listen_events`, `recently_played` | Append-only set union by `(device_id, client_seq)` | Zero lost listens, zero double-counting |
-| `favorites` | LWW per `(source, track_key)` with `(hlc_ms, device_id)` + `unliked` tombstones | Unlikes propagate cleanly and do not resurrect |
-| `playlists`, `playlist_folders` | Stable UUIDs, LWW metadata + tombstones, fractional-index track ordering | Concurrent offline additions from both devices are preserved |
-| `settings` | Per-key LWW (excluding device-local keys like `output_device` and `music_dirs`) | Shared preferences stay aligned without breaking local hardware config |
-| `queue_handoff` | Snapshot per device via `PutSnapshot` | Explicit pull/push handoff without stomping active playback |
+| Namespace | Payload | Merge Strategy |
+| --------- | ------- | -------------- |
+| `favorites` | `favorite_set { source, track_key, favorited }` | LWW per `(source, track_key)` on `(hlc_ms, device_id)`; unfavorites are tombstones so they do not resurrect |
+| `play_counts` | `play_count_sync { source, track_key, count, last_played_at }` | LWW per `(source, track_key)`, counts merged as a maximum |
+| `listens` | `listen_recorded { source, track_key, played_at, title, artist, album, ... }` | Append-only; the client deduplicates on import (sent once the Kopuz listening log lands) |
+
+The portable profile (sources without credentials, themes, layout, playback and lyrics settings, Marketplace plugins) is one snapshot of kind `gpui-profile-v1`, restored on first contact and overwritten when it changes locally.
 
 ## 6. Anywhere Remote Control (`RemoteControlService`)
 
