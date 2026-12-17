@@ -126,7 +126,7 @@ Applied to `RegisterWithPassword`, `LoginWithPassword`, `CompleteOauth`, `BeginP
 
 The server stores and orders encrypted records without inspecting or decrypting their contents:
 
-- `PushOps(device_id, ops[])`: Up to 500 ops per batch. Each op carries `(client_seq, hlc_ms, namespace, ciphertext, nonce, key_version)`.
+- `PushOps(device_id, ops[])`: Up to 500 ops per batch. Each op carries `(client_seq, hlc_ms, namespace, ciphertext, nonce, key_version)`. `device_id` must be empty or match the device the access token was issued to. A namespace is 1 to 64 bytes, an op ciphertext at most 64 KiB, a snapshot ciphertext at most 2 MiB and a nonce at most 64 bytes.
 - **Idempotency:** PostgreSQL enforces `UNIQUE (user_id, device_id, client_seq)` with `ON CONFLICT DO NOTHING`. Network retries never duplicate ops and return exact `accepted_count` and `deduplicated_count`.
 - **Total ordering:** Every newly accepted op receives a monotonic `BIGSERIAL` `server_seq`. Pushes for one user take a per-user advisory lock until they commit, so a reader never sees a later op before an earlier one, and `PullOps` reads its rows and `latest_server_seq` from one snapshot. A client can therefore move its cursor to `latest_server_seq` once `has_more` is false without skipping anything.
 - **Live fanout:** Accepted ops are published to Redis channel `kopuzer:sync:{user_id}`. Connected `WatchOps` streams page through the missed backlog in PostgreSQL (`server_seq > since_server_seq`), then read the log again after each Redis Pub/Sub notification, filtering out echoes from the same `device_id`. Notifications only wake the stream; ops always come from the log, so a large backlog or two pushes published out of order never make a watcher skip an op.

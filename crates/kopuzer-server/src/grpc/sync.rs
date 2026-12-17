@@ -3,7 +3,7 @@ use std::pin::Pin;
 use futures_util::StreamExt;
 use kopuzer_proto::v1::sync_service_server::SyncService;
 use kopuzer_proto::v1::{
-    EncryptedOp, GetSnapshotRequest, PullOpsRequest, PullOpsResponse, PushOpsRequest,
+    EncryptedOp, GetSnapshotRequest, IncomingOp, PullOpsRequest, PullOpsResponse, PushOpsRequest,
     PushOpsResponse, PutSnapshotRequest, SnapshotMeta, SnapshotResponse, WatchOpsRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,64 @@ use crate::grpc::AppState;
 use crate::redis_store::sync_channel;
 
 const WATCH_PAGE: i64 = 500;
+const MAX_PUSH_OPS: usize = 500;
+const MAX_OP_CIPHERTEXT: usize = 64 * 1024;
+const MAX_SNAPSHOT_CIPHERTEXT: usize = 2 * 1024 * 1024;
+const MAX_NONCE: usize = 64;
+const MAX_TAG: usize = 64;
+
+/// The device a write is recorded under. It must be the one the access token
+/// was issued to: otherwise a session could push ops as another device, and
+/// that device would skip them as its own echoes.
+fn writing_device(auth_device: String, claimed: &str) -> Result<String, Status> {
+    let claimed = claimed.trim();
+    if claimed.is_empty() || claimed == auth_device {
+        return Ok(auth_device);
+    }
+    if auth_device.is_empty() {
+        return Ok(claimed.to_string());
+    }
+    Err(Status::permission_denied(
+        "device_id does not match the authenticated device",
+    ))
+}
+
+fn check_tag(what: &str, tag: &str) -> Result<(), Status> {
+    if tag.trim().is_empty() || tag.len() > MAX_TAG {
+        return Err(Status::invalid_argument(format!(
+            "{what} must be 1 to {MAX_TAG} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn check_sealed(what: &str, ciphertext: &[u8], nonce: &[u8], max: usize) -> Result<(), Status> {
+    if ciphertext.len() > max {
+        return Err(Status::invalid_argument(format!(
+            "{what} ciphertext exceeds {max} bytes"
+        )));
+    }
+    if nonce.len() > MAX_NONCE {
+        return Err(Status::invalid_argument(format!(
+            "{what} nonce exceeds {MAX_NONCE} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn check_ops(ops: &[IncomingOp]) -> Result<(), Status> {
+    if ops.len() > MAX_PUSH_OPS {
+        return Err(Status::invalid_argument(format!(
+            "at most {MAX_PUSH_OPS} ops can be pushed per request"
+        )));
+    }
+    for (index, op) in ops.iter().enumerate() {
+        let what = format!("op {index}");
+        check_tag(&format!("{what} namespace"), &op.namespace)?;
+        check_sealed(&what, &op.ciphertext, &op.nonce, MAX_OP_CIPHERTEXT)?;
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 struct PublishedOp {
@@ -54,16 +112,8 @@ impl SyncService for SyncGrpc {
     ) -> Result<Response<PushOpsResponse>, Status> {
         let auth = self.state.authenticate(&request)?;
         let req = request.into_inner();
-        let device_id = if req.device_id.trim().is_empty() {
-            auth.device_id
-        } else {
-            req.device_id.trim().to_string()
-        };
-        if req.ops.len() > 500 {
-            return Err(Status::invalid_argument(
-                "at most 500 ops can be pushed per request",
-            ));
-        }
+        let device_id = writing_device(auth.device_id, &req.device_id)?;
+        check_ops(&req.ops)?;
 
         let new_ops: Vec<NewSyncOp> = req
             .ops
@@ -192,14 +242,14 @@ impl SyncService for SyncGrpc {
     ) -> Result<Response<SnapshotMeta>, Status> {
         let auth = self.state.authenticate(&request)?;
         let req = request.into_inner();
-        if req.kind.trim().is_empty() {
-            return Err(Status::invalid_argument("snapshot kind is required"));
-        }
-        let device_id = if req.device_id.trim().is_empty() {
-            auth.device_id
-        } else {
-            req.device_id.trim().to_string()
-        };
+        check_tag("snapshot kind", &req.kind)?;
+        check_sealed(
+            "snapshot",
+            &req.ciphertext,
+            &req.nonce,
+            MAX_SNAPSHOT_CIPHERTEXT,
+        )?;
+        let device_id = writing_device(auth.device_id, &req.device_id)?;
         let row = self
             .state
             .db
@@ -390,5 +440,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(take(&mut rx, 2).await, vec![700, 701]);
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    #[test]
+    fn writes_belong_to_the_token_device() {
+        assert_eq!(writing_device("phone".into(), "").unwrap(), "phone");
+        assert_eq!(writing_device("phone".into(), " phone ").unwrap(), "phone");
+        assert_eq!(writing_device(String::new(), "phone").unwrap(), "phone");
+        assert_eq!(
+            writing_device("phone".into(), "desktop")
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn oversized_or_untagged_ops_are_refused() {
+        let op = |namespace: &str, size: usize| IncomingOp {
+            namespace: namespace.into(),
+            ciphertext: vec![0; size],
+            nonce: vec![0; 12],
+            ..Default::default()
+        };
+        assert!(check_ops(&[op("listens", MAX_OP_CIPHERTEXT)]).is_ok());
+        assert!(check_ops(&[op("listens", MAX_OP_CIPHERTEXT + 1)]).is_err());
+        assert!(check_ops(&[op(" ", 1)]).is_err());
+        assert!(check_ops(&vec![op("favorites", 1); MAX_PUSH_OPS + 1]).is_err());
     }
 }
