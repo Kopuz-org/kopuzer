@@ -632,6 +632,15 @@ impl Database {
         ops: &[NewSyncOp],
     ) -> Result<(Vec<SyncOpRow>, u32, i64), DbError> {
         let mut tx = self.pool.begin().await?;
+        // `server_seq` comes from one global sequence, so two pushes for the
+        // same user could commit out of order and briefly show a reader seq 11
+        // without seq 10. A reader that moves its cursor past 11 would never
+        // see 10. Holding a per-user lock until commit keeps each user's
+        // visible log a gapless prefix.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
         let mut inserted = Vec::with_capacity(ops.len());
         let mut deduplicated = 0u32;
 
@@ -678,6 +687,13 @@ impl Database {
         limit: i64,
     ) -> Result<(Vec<SyncOpRow>, i64, bool), DbError> {
         let fetch_limit = limit.clamp(1, 1000) + 1;
+        // Read the rows and `latest` from one snapshot: clients jump their
+        // cursor to `latest` when `has_more` is false, so an op committed
+        // between two separate reads would be skipped.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
         let mut rows = if let Some(ns) = namespace.filter(|s| !s.is_empty()) {
             sqlx::query_as::<_, SyncOpRow>(
                 r#"
@@ -692,7 +708,7 @@ impl Database {
             .bind(since_server_seq)
             .bind(ns)
             .bind(fetch_limit)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?
         } else {
             sqlx::query_as::<_, SyncOpRow>(
@@ -707,7 +723,7 @@ impl Database {
             .bind(user_id)
             .bind(since_server_seq)
             .bind(fetch_limit)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?
         };
 
@@ -718,8 +734,9 @@ impl Database {
         let latest: Option<i64> =
             sqlx::query_scalar("SELECT MAX(server_seq) FROM sync_ops WHERE user_id = $1")
                 .bind(user_id)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await?;
+        tx.commit().await?;
 
         Ok((rows, latest.unwrap_or(0), has_more))
     }
@@ -858,5 +875,74 @@ mod tests {
     #[test]
     fn normalizes_emails_consistently() {
         assert_eq!(normalize_email("  Alice@Example.COM "), "alice@example.com");
+    }
+
+    /// Connects to `KOPUZER_TEST_DATABASE_URL`; tests that need PostgreSQL
+    /// skip when it is unset.
+    pub(crate) async fn test_db() -> Option<Database> {
+        let url = std::env::var("KOPUZER_TEST_DATABASE_URL").ok()?;
+        let db = Database::connect(&url)
+            .await
+            .expect("connect test database");
+        db.migrate().await.expect("migrate test database");
+        Some(db)
+    }
+
+    pub(crate) async fn test_user(db: &Database) -> Uuid {
+        db.create_user_with_password(&format!("{}@test.invalid", Uuid::new_v4()), "x", "")
+            .await
+            .expect("create test user")
+            .id
+    }
+
+    fn op(client_seq: i64) -> NewSyncOp {
+        NewSyncOp {
+            client_seq,
+            hlc_ms: client_seq,
+            namespace: "favorites".into(),
+            ciphertext: vec![1],
+            nonce: vec![2],
+            key_version: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reader_following_the_cursor_sees_every_concurrent_push() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let writers: Vec<_> = (0..8)
+            .map(|device| {
+                let db = db.clone();
+                tokio::spawn(async move {
+                    for seq in 0..40 {
+                        db.push_sync_ops(user, &format!("device-{device}"), &[op(seq)])
+                            .await
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+
+        let mut cursor = 0;
+        let mut seen = std::collections::HashSet::new();
+        let mut follow = async |cursor: &mut i64| loop {
+            let (rows, latest, has_more) = db.pull_sync_ops(user, *cursor, None, 7).await.unwrap();
+            for row in &rows {
+                seen.insert(row.server_seq);
+                *cursor = (*cursor).max(row.server_seq);
+            }
+            if !has_more {
+                *cursor = (*cursor).max(latest);
+                return;
+            }
+        };
+        while !writers.iter().all(|w| w.is_finished()) {
+            follow(&mut cursor).await;
+        }
+        for writer in writers {
+            writer.await.unwrap();
+        }
+        follow(&mut cursor).await;
+        assert_eq!(seen.len(), 8 * 40);
     }
 }
