@@ -19,6 +19,7 @@ pub struct Config {
     pub rate_limit: RateLimitConfig,
     pub oauth: OAuthConfig,
     pub passkey: PasskeyConfig,
+    pub social: SocialConfig,
     pub pairing: PairingConfig,
     pub backup: BackupConfig,
     pub telemetry: TelemetryConfig,
@@ -113,6 +114,14 @@ pub struct PasskeyConfig {
     pub rp_id: String,
     pub rp_origin: String,
     pub rp_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SocialConfig {
+    /// How long a now-playing row stays visible after its last update.
+    pub now_playing_ttl_secs: u64,
+    /// Default lifetime used when CreatePlaylistShare sends expires_in_secs = 0.
+    pub playlist_share_ttl_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +250,10 @@ impl Config {
                 rp_id: env_or("WEBAUTHN_RP_ID", "localhost"),
                 rp_origin: env_or("WEBAUTHN_RP_ORIGIN", "http://localhost:8080"),
                 rp_name: env_or("WEBAUTHN_RP_NAME", "Kopuz"),
+            },
+            social: SocialConfig {
+                now_playing_ttl_secs: u64_env("SOCIAL_NOW_PLAYING_TTL_SECS", 600),
+                playlist_share_ttl_secs: u64_env("PLAYLIST_SHARE_TTL_SECS", 90 * 24 * 60 * 60),
             },
             pairing: PairingConfig {
                 ttl: Duration::from_secs(u64_env("PAIRING_TTL_SECS", 120).max(30)),

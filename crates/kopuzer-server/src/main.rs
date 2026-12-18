@@ -10,6 +10,7 @@ use kopuzer_proto::v1::library_service_server::LibraryServiceServer;
 use kopuzer_proto::v1::pairing_service_server::PairingServiceServer;
 use kopuzer_proto::v1::remote_control_service_server::RemoteControlServiceServer;
 use kopuzer_proto::v1::scrobble_service_server::ScrobbleServiceServer;
+use kopuzer_proto::v1::social_service_server::SocialServiceServer;
 use kopuzer_proto::v1::sync_service_server::SyncServiceServer;
 use tonic::transport::Server;
 
@@ -25,6 +26,7 @@ use kopuzer_server::grpc::library::LibraryGrpc;
 use kopuzer_server::grpc::pairing::PairingGrpc;
 use kopuzer_server::grpc::remote::RemoteGrpc;
 use kopuzer_server::grpc::scrobble::ScrobbleGrpc;
+use kopuzer_server::grpc::social::SocialGrpc;
 use kopuzer_server::grpc::sync::SyncGrpc;
 use kopuzer_server::redis_store::RedisStore;
 use kopuzer_server::scrobble::ScrobbleRelay;
@@ -156,6 +158,9 @@ async fn main() -> Result<()> {
         .set_serving::<JamServiceServer<JamGrpc>>()
         .await;
     health_reporter
+        .set_serving::<SocialServiceServer<SocialGrpc>>()
+        .await;
+    health_reporter
         .set_serving::<LibraryServiceServer<LibraryGrpc>>()
         .await;
     health_reporter
@@ -183,6 +188,7 @@ async fn main() -> Result<()> {
             state.clone(),
         )))
         .add_service(JamServiceServer::new(JamGrpc::new(state.clone())))
+        .add_service(SocialServiceServer::new(SocialGrpc::new(state.clone())))
         .add_service(LibraryServiceServer::new(LibraryGrpc::new(state.clone())))
         .add_service(PairingServiceServer::new(PairingGrpc::new(state.clone())))
         .add_service(

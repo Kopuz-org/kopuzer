@@ -399,7 +399,7 @@ mod tests {
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
         BackupConfig, Config, JwtConfig, OAuthConfig, PairingConfig, PasskeyConfig,
-        RateLimitConfig, ScrobbleConfig, SelfHostConfig, TelemetryConfig,
+        RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, TelemetryConfig,
     };
     use crate::db::Database;
     use crate::grpc::AppState;
@@ -440,6 +440,10 @@ mod tests {
                 rp_id: "localhost".into(),
                 rp_origin: "http://localhost:8080".into(),
                 rp_name: "Kopuz".into(),
+            },
+            social: SocialConfig {
+                now_playing_ttl_secs: 600,
+                playlist_share_ttl_secs: 90 * 24 * 60 * 60,
             },
             pairing: PairingConfig { ttl },
             backup: BackupConfig {

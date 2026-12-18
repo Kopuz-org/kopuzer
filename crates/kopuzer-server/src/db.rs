@@ -18,6 +18,18 @@ pub enum DbError {
     UnverifiedEmailConflict,
     #[error("not found")]
     NotFound,
+    #[error("{0}")]
+    NotFoundMessage(String),
+    #[error("{0}")]
+    InvalidArgument(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    Precondition(String),
+    #[error("{0}")]
+    PermissionDenied(String),
+    #[error("{0}")]
+    QuotaExceeded(String),
     #[error("backup limit of {0} per user reached")]
     BackupQuotaExceeded(i64),
     #[error("snapshot was modified since the expected version")]
@@ -169,10 +181,104 @@ pub struct JamRoomRow {
     pub name: String,
     pub host_user_id: Uuid,
     pub policy: i16,
+    pub is_public: bool,
     pub state_json: serde_json::Value,
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, FromRow)]
+pub struct PublicJamRoomRow {
+    pub id: Uuid,
+    pub invite_code: String,
+    pub name: String,
+    pub host_user_id: Uuid,
+    pub host_display_name: String,
+    pub policy: i16,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, Default, FromRow)]
+pub struct PrivacySettingsRow {
+    pub discoverable: bool,
+    pub share_now_playing: bool,
+    pub allow_friend_requests: bool,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ProfileSearchRow {
+    pub id: Uuid,
+    pub display_name: String,
+    pub avatar_url: String,
+    pub relationship: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct FriendshipRow {
+    pub user_low: Uuid,
+    pub user_high: Uuid,
+    pub requested_by: Uuid,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub responded_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct FriendshipViewRow {
+    pub other_user_id: Uuid,
+    pub display_name: String,
+    pub avatar_url: String,
+    pub status: String,
+    pub requested_by: Uuid,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewNowPlaying {
+    pub source: String,
+    pub track_key: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub position_ms: i64,
+    pub playing: bool,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct NowPlayingRow {
+    pub user_id: Uuid,
+    pub source: String,
+    pub track_key: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub position_ms: i64,
+    pub playing: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPlaylistShare<'a> {
+    pub token: &'a str,
+    pub owner_user_id: Uuid,
+    pub title: &'a str,
+    pub ciphertext: &'a [u8],
+    pub nonce: &'a [u8],
+    pub key_version: i32,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct PlaylistShareRow {
+    pub token: String,
+    pub owner_user_id: Uuid,
+    pub title: String,
+    pub ciphertext: Vec<u8>,
+    pub nonce: Vec<u8>,
+    pub key_version: i32,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
 #[derive(Debug, Clone, FromRow)]
 pub struct LibraryTrackRow {
     pub id: Uuid,
@@ -361,6 +467,11 @@ impl Database {
             .fetch_one(&self.pool)
             .await?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pool(&self) -> &PgPool {
+        &self.pool
     }
 
     pub async fn create_user_with_password(
@@ -1161,15 +1272,16 @@ impl Database {
         invite_code: &str,
         name: &str,
         policy: i16,
+        is_public: bool,
         state: &StoredJamState,
     ) -> Result<JamRoomRow, DbError> {
         let id = Uuid::new_v4();
         let state_json = serde_json::to_value(state).unwrap_or_default();
         let row = sqlx::query_as::<_, JamRoomRow>(
             r#"
-            INSERT INTO jam_rooms (id, invite_code, name, host_user_id, policy, state_json)
-            VALUES ($1, $2, $3, $4, $5, $6)
-            RETURNING id, invite_code, name, host_user_id, policy, state_json, created_at
+            INSERT INTO jam_rooms (id, invite_code, name, host_user_id, policy, is_public, state_json)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING id, invite_code, name, host_user_id, policy, is_public, state_json, created_at
             "#,
         )
         .bind(id)
@@ -1177,6 +1289,7 @@ impl Database {
         .bind(name)
         .bind(host_user_id)
         .bind(policy)
+        .bind(is_public)
         .bind(state_json)
         .fetch_one(&self.pool)
         .await?;
@@ -1186,7 +1299,7 @@ impl Database {
     pub async fn get_jam_room_by_id(&self, room_id: Uuid) -> Result<Option<JamRoomRow>, DbError> {
         let row = sqlx::query_as::<_, JamRoomRow>(
             r#"
-            SELECT id, invite_code, name, host_user_id, policy, state_json, created_at
+            SELECT id, invite_code, name, host_user_id, policy, is_public, state_json, created_at
             FROM jam_rooms
             WHERE id = $1
             "#,
@@ -1203,7 +1316,7 @@ impl Database {
     ) -> Result<Option<JamRoomRow>, DbError> {
         let row = sqlx::query_as::<_, JamRoomRow>(
             r#"
-            SELECT id, invite_code, name, host_user_id, policy, state_json, created_at
+            SELECT id, invite_code, name, host_user_id, policy, is_public, state_json, created_at
             FROM jam_rooms
             WHERE UPPER(invite_code) = UPPER($1)
             "#,
@@ -1212,6 +1325,27 @@ impl Database {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    pub async fn list_public_jam_rooms(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<PublicJamRoomRow>, DbError> {
+        let rows = sqlx::query_as::<_, PublicJamRoomRow>(
+            r#"
+            SELECT j.id, j.invite_code, j.name, j.host_user_id,
+                   u.display_name AS host_display_name, j.policy, j.created_at
+            FROM jam_rooms j
+            JOIN users u ON u.id = j.host_user_id
+            WHERE j.is_public = TRUE
+            ORDER BY j.created_at DESC, j.id DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     pub async fn update_jam_room_state(
@@ -1228,9 +1362,47 @@ impl Database {
         Ok(())
     }
 
-    /// Replace the indexed library with one completed scan result inside a
-    /// single transaction. Existing rows keep their `id` as long as their
-    /// `relative_path` is unchanged. Rows whose files disappeared are deleted.
+    pub async fn get_privacy_settings(&self, user_id: Uuid) -> Result<PrivacySettingsRow, DbError> {
+        let row = sqlx::query_as::<_, PrivacySettingsRow>(
+            r#"
+            SELECT discoverable, share_now_playing, allow_friend_requests
+            FROM social_privacy_settings
+            WHERE user_id = $1
+            "#,
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.unwrap_or_default())
+    }
+
+    pub async fn update_privacy_settings(
+        &self,
+        user_id: Uuid,
+        settings: &PrivacySettingsRow,
+    ) -> Result<PrivacySettingsRow, DbError> {
+        let row = sqlx::query_as::<_, PrivacySettingsRow>(
+            r#"
+            INSERT INTO social_privacy_settings
+                (user_id, discoverable, share_now_playing, allow_friend_requests, updated_at)
+            VALUES ($1, $2, $3, $4, NOW())
+            ON CONFLICT (user_id) DO UPDATE
+            SET discoverable = EXCLUDED.discoverable,
+                share_now_playing = EXCLUDED.share_now_playing,
+                allow_friend_requests = EXCLUDED.allow_friend_requests,
+                updated_at = NOW()
+            RETURNING discoverable, share_now_playing, allow_friend_requests
+            "#,
+        )
+        .bind(user_id)
+        .bind(settings.discoverable)
+        .bind(settings.share_now_playing)
+        .bind(settings.allow_friend_requests)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     pub async fn apply_library_scan(
         &self,
         tracks: &[ScannedLibraryTrack],
@@ -1488,6 +1660,49 @@ impl Database {
         Ok(row)
     }
 
+    pub async fn search_discoverable_profiles(
+        &self,
+        caller_id: Uuid,
+        query: &str,
+    ) -> Result<Vec<ProfileSearchRow>, DbError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{}%", escape_like(trimmed));
+        let email = looks_like_email(trimmed).then_some(trimmed);
+        let rows = sqlx::query_as::<_, ProfileSearchRow>(
+            r#"
+            SELECT u.id, u.display_name, u.avatar_url,
+                   CASE
+                       WHEN f.status = 'accepted' THEN 'friend'
+                       WHEN f.status = 'pending' AND f.requested_by = $1 THEN 'outgoing_request'
+                       WHEN f.status = 'pending' THEN 'incoming_request'
+                       ELSE 'none'
+                   END AS relationship
+            FROM users u
+            JOIN social_privacy_settings p
+              ON p.user_id = u.id AND p.discoverable = TRUE
+            LEFT JOIN friendships f
+              ON (f.user_low = $1 AND f.user_high = u.id)
+              OR (f.user_high = $1 AND f.user_low = u.id)
+            WHERE u.id <> $1
+              AND (
+                  u.display_name ILIKE $2 ESCAPE '\'
+                  OR ($3::text IS NOT NULL AND LOWER(u.email) = LOWER($3))
+              )
+            ORDER BY u.display_name ASC, u.id ASC
+            LIMIT 20
+            "#,
+        )
+        .bind(caller_id)
+        .bind(&pattern)
+        .bind(email)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     #[cfg(test)]
     pub(crate) async fn clear_library_tracks(&self) -> Result<(), sqlx::Error> {
         sqlx::query("DELETE FROM library_tracks")
@@ -1576,6 +1791,400 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    pub async fn send_friend_request(
+        &self,
+        caller_id: Uuid,
+        target_id: Uuid,
+    ) -> Result<FriendshipRow, DbError> {
+        if caller_id == target_id {
+            return Err(DbError::InvalidArgument(
+                "cannot send a friend request to yourself".into(),
+            ));
+        }
+        let mut tx = self.pool.begin().await?;
+        let target: Option<(bool, bool)> = sqlx::query_as(
+            r#"
+            SELECT COALESCE(p.discoverable, FALSE), COALESCE(p.allow_friend_requests, FALSE)
+            FROM users u
+            LEFT JOIN social_privacy_settings p ON p.user_id = u.id
+            WHERE u.id = $1
+            "#,
+        )
+        .bind(target_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((discoverable, allow_friend_requests)) = target else {
+            return Err(DbError::NotFoundMessage("user not found".into()));
+        };
+        if !discoverable || !allow_friend_requests {
+            return Err(DbError::Precondition(
+                "target does not accept friend requests".into(),
+            ));
+        }
+
+        let (low, high) = ordered_pair(caller_id, target_id);
+        let existing = sqlx::query_as::<_, FriendshipRow>(
+            r#"
+            SELECT user_low, user_high, requested_by, status, created_at, responded_at
+            FROM friendships
+            WHERE user_low = $1 AND user_high = $2
+            "#,
+        )
+        .bind(low)
+        .bind(high)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = existing {
+            return match row.status.as_str() {
+                "accepted" => Err(DbError::Conflict("already friends".into())),
+                _ if row.requested_by == caller_id => {
+                    Err(DbError::Conflict("friend request already pending".into()))
+                }
+                _ => Err(DbError::Conflict(
+                    "incoming friend request pending; respond to it instead".into(),
+                )),
+            };
+        }
+
+        let inserted = sqlx::query_as::<_, FriendshipRow>(
+            r#"
+            INSERT INTO friendships (user_low, user_high, requested_by, status)
+            VALUES ($1, $2, $3, 'pending')
+            ON CONFLICT (user_low, user_high) DO NOTHING
+            RETURNING user_low, user_high, requested_by, status, created_at, responded_at
+            "#,
+        )
+        .bind(low)
+        .bind(high)
+        .bind(caller_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = inserted else {
+            return Err(DbError::Conflict("friend request already exists".into()));
+        };
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn respond_friend_request(
+        &self,
+        caller_id: Uuid,
+        requester_id: Uuid,
+        accept: bool,
+    ) -> Result<(FriendshipRow, bool), DbError> {
+        if caller_id == requester_id {
+            return Err(DbError::InvalidArgument(
+                "cannot respond to your own friend request".into(),
+            ));
+        }
+        let (low, high) = ordered_pair(caller_id, requester_id);
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query_as::<_, FriendshipRow>(
+            r#"
+            SELECT user_low, user_high, requested_by, status, created_at, responded_at
+            FROM friendships
+            WHERE user_low = $1 AND user_high = $2
+              AND status = 'pending' AND requested_by = $3
+            FOR UPDATE
+            "#,
+        )
+        .bind(low)
+        .bind(high)
+        .bind(requester_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            DbError::NotFoundMessage("no pending friend request from that user".into())
+        })?;
+
+        let row = if accept {
+            sqlx::query_as::<_, FriendshipRow>(
+                r#"
+                UPDATE friendships
+                SET status = 'accepted', responded_at = NOW()
+                WHERE user_low = $1 AND user_high = $2
+                RETURNING user_low, user_high, requested_by, status, created_at, responded_at
+                "#,
+            )
+            .bind(low)
+            .bind(high)
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            sqlx::query(
+                "DELETE FROM friendships WHERE user_low = $1 AND user_high = $2 AND status = 'pending'",
+            )
+            .bind(low)
+            .bind(high)
+            .execute(&mut *tx)
+            .await?;
+            existing
+        };
+        tx.commit().await?;
+        Ok((row, accept))
+    }
+
+    pub async fn remove_friend(&self, caller_id: Uuid, friend_id: Uuid) -> Result<bool, DbError> {
+        if caller_id == friend_id {
+            return Ok(false);
+        }
+        let (low, high) = ordered_pair(caller_id, friend_id);
+        let result = sqlx::query(
+            "DELETE FROM friendships WHERE user_low = $1 AND user_high = $2 AND status = 'accepted'",
+        )
+        .bind(low)
+        .bind(high)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn list_friends(&self, caller_id: Uuid) -> Result<Vec<FriendshipViewRow>, DbError> {
+        let rows = sqlx::query_as::<_, FriendshipViewRow>(
+            r#"
+            SELECT
+                CASE WHEN f.user_low = $1 THEN f.user_high ELSE f.user_low END AS other_user_id,
+                u.display_name,
+                u.avatar_url,
+                f.status,
+                f.requested_by,
+                f.created_at
+            FROM friendships f
+            JOIN users u
+              ON u.id = CASE WHEN f.user_low = $1 THEN f.user_high ELSE f.user_low END
+            WHERE f.status = 'accepted' AND (f.user_low = $1 OR f.user_high = $1)
+            ORDER BY u.display_name ASC, f.created_at ASC
+            "#,
+        )
+        .bind(caller_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_friend_requests(
+        &self,
+        caller_id: Uuid,
+    ) -> Result<(Vec<FriendshipViewRow>, Vec<FriendshipViewRow>), DbError> {
+        let incoming = sqlx::query_as::<_, FriendshipViewRow>(
+            r#"
+            SELECT
+                CASE WHEN f.user_low = $1 THEN f.user_high ELSE f.user_low END AS other_user_id,
+                u.display_name,
+                u.avatar_url,
+                f.status,
+                f.requested_by,
+                f.created_at
+            FROM friendships f
+            JOIN users u
+              ON u.id = CASE WHEN f.user_low = $1 THEN f.user_high ELSE f.user_low END
+            WHERE f.status = 'pending' AND f.requested_by <> $1
+              AND (f.user_low = $1 OR f.user_high = $1)
+            ORDER BY f.created_at DESC
+            "#,
+        )
+        .bind(caller_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let outgoing = sqlx::query_as::<_, FriendshipViewRow>(
+            r#"
+            SELECT
+                CASE WHEN f.user_low = $1 THEN f.user_high ELSE f.user_low END AS other_user_id,
+                u.display_name,
+                u.avatar_url,
+                f.status,
+                f.requested_by,
+                f.created_at
+            FROM friendships f
+            JOIN users u
+              ON u.id = CASE WHEN f.user_low = $1 THEN f.user_high ELSE f.user_low END
+            WHERE f.status = 'pending' AND f.requested_by = $1
+              AND (f.user_low = $1 OR f.user_high = $1)
+            ORDER BY f.created_at DESC
+            "#,
+        )
+        .bind(caller_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok((incoming, outgoing))
+    }
+
+    pub async fn is_accepted_friend(&self, a: Uuid, b: Uuid) -> Result<bool, DbError> {
+        if a == b {
+            return Ok(false);
+        }
+        let (low, high) = ordered_pair(a, b);
+        let exists = sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM friendships
+                WHERE user_low = $1 AND user_high = $2 AND status = 'accepted'
+            )
+            "#,
+        )
+        .bind(low)
+        .bind(high)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists)
+    }
+
+    pub async fn set_now_playing(
+        &self,
+        user_id: Uuid,
+        item: &NewNowPlaying,
+    ) -> Result<(), DbError> {
+        let settings = self.get_privacy_settings(user_id).await?;
+        if !settings.share_now_playing {
+            return Err(DbError::Precondition(
+                "enable share_now_playing before updating now playing".into(),
+            ));
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO social_now_playing
+                (user_id, source, track_key, title, artist, album, position_ms, playing, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+            ON CONFLICT (user_id) DO UPDATE
+            SET source = EXCLUDED.source,
+                track_key = EXCLUDED.track_key,
+                title = EXCLUDED.title,
+                artist = EXCLUDED.artist,
+                album = EXCLUDED.album,
+                position_ms = EXCLUDED.position_ms,
+                playing = EXCLUDED.playing,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(user_id)
+        .bind(&item.source)
+        .bind(&item.track_key)
+        .bind(&item.title)
+        .bind(&item.artist)
+        .bind(&item.album)
+        .bind(item.position_ms)
+        .bind(item.playing)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn clear_now_playing(&self, user_id: Uuid) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM social_now_playing WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_now_playing_for_viewer(
+        &self,
+        viewer_id: Uuid,
+        target_id: Uuid,
+        ttl_secs: u64,
+    ) -> Result<Option<NowPlayingRow>, DbError> {
+        let target_exists =
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
+                .bind(target_id)
+                .fetch_one(&self.pool)
+                .await?;
+        if !target_exists {
+            return Err(DbError::NotFoundMessage("user not found".into()));
+        }
+        if viewer_id != target_id && !self.is_accepted_friend(viewer_id, target_id).await? {
+            return Err(DbError::PermissionDenied(
+                "can only view now playing for yourself or accepted friends".into(),
+            ));
+        }
+        let settings = self.get_privacy_settings(target_id).await?;
+        if !settings.share_now_playing {
+            return Ok(None);
+        }
+        let ttl = i64::try_from(ttl_secs).unwrap_or(i64::MAX);
+        let row = sqlx::query_as::<_, NowPlayingRow>(
+            r#"
+            SELECT user_id, source, track_key, title, artist, album, position_ms, playing, updated_at
+            FROM social_now_playing
+            WHERE user_id = $1
+              AND updated_at > NOW() - ($2::bigint * INTERVAL '1 second')
+            "#,
+        )
+        .bind(target_id)
+        .bind(ttl)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Store a share unless the owner already has `max_active` unrevoked,
+    /// unexpired shares. The count and insert are one statement; concurrent
+    /// creates can overshoot by a few, which is fine for an abuse cap.
+    pub async fn create_playlist_share(
+        &self,
+        share: &NewPlaylistShare<'_>,
+        max_active: i64,
+    ) -> Result<PlaylistShareRow, DbError> {
+        let row = sqlx::query_as::<_, PlaylistShareRow>(
+            r#"
+            INSERT INTO playlist_shares
+                (token, owner_user_id, title, ciphertext, nonce, key_version, expires_at)
+            SELECT $1, $2, $3, $4, $5, $6, $7
+            WHERE (
+                SELECT COUNT(*) FROM playlist_shares
+                WHERE owner_user_id = $2 AND revoked_at IS NULL AND expires_at > NOW()
+            ) < $8
+            RETURNING token, owner_user_id, title, ciphertext, nonce, key_version, created_at, expires_at, revoked_at
+            "#,
+        )
+        .bind(share.token)
+        .bind(share.owner_user_id)
+        .bind(share.title)
+        .bind(share.ciphertext)
+        .bind(share.nonce)
+        .bind(share.key_version)
+        .bind(share.expires_at)
+        .bind(max_active)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.ok_or_else(|| {
+            DbError::QuotaExceeded(format!(
+                "at most {max_active} active playlist shares per user; revoke one first"
+            ))
+        })
+    }
+
+    pub async fn get_active_playlist_share(
+        &self,
+        token: &str,
+    ) -> Result<Option<PlaylistShareRow>, DbError> {
+        let row = sqlx::query_as::<_, PlaylistShareRow>(
+            r#"
+            SELECT token, owner_user_id, title, ciphertext, nonce, key_version, created_at, expires_at, revoked_at
+            FROM playlist_shares
+            WHERE token = $1 AND revoked_at IS NULL AND expires_at > NOW()
+            "#,
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn revoke_playlist_share(
+        &self,
+        token: &str,
+        owner_user_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE playlist_shares SET revoked_at = NOW() WHERE token = $1 AND owner_user_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(token)
+        .bind(owner_user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Atomically claim due pending rows and increment their attempt counter.
@@ -1701,6 +2310,32 @@ impl Database {
 
 pub fn normalize_email(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
+}
+
+pub fn looks_like_email(query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    match trimmed.split_once('@') {
+        Some((local, domain)) => !local.is_empty() && !domain.is_empty() && !domain.contains('@'),
+        None => false,
+    }
+}
+
+pub fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn ordered_pair(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
+    if a < b { (a, b) } else { (b, a) }
 }
 
 #[cfg(test)]

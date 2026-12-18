@@ -409,6 +409,12 @@ impl RedisStore {
         Ok(members)
     }
 
+    pub async fn jam_member_count(&self, room_id: &str) -> Result<usize> {
+        let mut conn = self.conn.clone();
+        let count: usize = conn.hlen(jam_members_key(room_id)).await?;
+        Ok(count)
+    }
+
     pub async fn publish(&self, channel: &str, payload: &str) -> Result<usize> {
         let mut conn = self.conn.clone();
         let subscribers: usize = conn.publish(channel, payload).await?;

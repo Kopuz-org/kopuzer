@@ -4,13 +4,14 @@ This document specifies the system architecture, wire contracts, security bounda
 
 ## 1. System Overview & Goals
 
-Kopuzer provides five capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
+Kopuzer provides six capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
 
 1. **End-to-End Encrypted State Sync (`SyncService`):** Lossless synchronization of listening logs, favorites, playlists, playlist folders, settings, and queue handoff snapshots across desktop and mobile devices, even when devices are never online simultaneously.
 2. **Anywhere Remote Control (`RemoteControlService`):** Encrypted bidirectional command relay between a user's online Kopuz daemons over any network (Wi-Fi or cellular) without NAT traversal or port forwarding.
 3. **Listen-Together Jam Rooms (`JamService`):** Real-time shared listening rooms with server-authoritative playback clocks and portable cross-backend track descriptors.
-4. **Self-Host Music Library (`LibraryService`):** Optional scanning and streaming of a local music folder for NAS and home-server deployments, sharing the same accounts, devices, and sync state as the rest of Kopuzer.
-5. **Opt-in Scrobble Relay (`ScrobbleService`):** Optional server-side forwarding of plaintext listens to Last.fm and ListenBrainz with queued retries, so offline devices do not lose scrobbles and service tokens live in one place.
+4. **Opt-In Social Features (`SocialService`):** Friends, profile discovery, friend-only now-playing presence, encrypted playlist share links, and public Jam room discovery. Nothing is shared unless the user explicitly enables it.
+5. **Self-Host Music Library (`LibraryService`):** Optional scanning and streaming of a local music folder for NAS and home-server deployments, sharing the same accounts, devices, and sync state as the rest of Kopuzer.
+6. **Opt-in Scrobble Relay (`ScrobbleService`):** Optional server-side forwarding of plaintext listens to Last.fm and ListenBrainz with queued retries, so offline devices do not lose scrobbles and service tokens live in one place.
 
 ### Design Principles
 
@@ -47,8 +48,8 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LibraryService`, `PairingService`, `ScrobbleService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
-| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`) |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
+| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
 
@@ -65,6 +66,8 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `LibraryService` | `ListTracks`, `GetTrack`, `StreamTrack`, `Rescan`, `GetStats` | Server stream (`StreamTrack`) | Bearer JWT |
 | `PairingService` | `CreatePairingSession`, `GetPairingSession`, `CompletePairing` | Unary | Bearer JWT (session owner) |
 | `PairingService` | `SubmitNewDevice`, `FetchPairingResult` | Unary | Pairing bearer token or short code |
+| `SocialService` | `GetPrivacySettings`, `UpdatePrivacySettings`, `SearchProfiles`, `SendFriendRequest`, `RespondFriendRequest`, `RemoveFriend`, `ListFriends`, `ListFriendRequests`, `UpdateNowPlaying`, `GetNowPlaying`, `CreatePlaylistShare`, `RevokePlaylistShare`, `ListPublicJamRooms` | Unary | Bearer JWT |
+| `SocialService` | `GetPlaylistShare` | Unary | Public by share token |
 | `ScrobbleService` | `GetSettings`, `UpdateSettings`, `SubmitScrobbles`, `ListScrobbleQueue`, `RetryScrobbles` | Unary | Bearer JWT |
 
 ## 4. Authentication & Security Architecture
@@ -189,8 +192,8 @@ The portable profile (sources without credentials, themes, layout, playback and 
 
 ### Room Lifecycle & Authorization
 
-- `CreateRoom` persists a room in `jam_rooms` with a 6-character uppercase invite code drawn from an unambiguous 32-character alphabet (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`).
-- `JoinRoom` resolves the invite code case-insensitively and returns the current `JamRoom` snapshot.
+- `CreateRoom` persists a room in `jam_rooms` with a 6-character uppercase invite code drawn from an unambiguous 32-character alphabet (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`). Rooms are private by default (`jam_rooms.is_public = FALSE`); `CreateRoomRequest.is_public` opts a room into public discovery.
+- `JoinRoom` resolves the invite code case-insensitively and returns the current `JamRoom` snapshot. Public rooms are still joined with the invite code; `ListPublicJamRooms` only advertises them to authenticated users.
 - `JamControlPolicy` is enforced server-side on every mutation frame:
   - `HOST_TRANSPORT_SHARED_QUEUE` (default): Host controls playback (`SetPlayback`) and removals; any member may `Enqueue`.
   - `EVERYONE`: Any room member may control playback, enqueue, and remove tracks.
@@ -209,7 +212,43 @@ The portable profile (sources without credentials, themes, layout, playback and 
 
 Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `album`, `duration_ms`, and optional `source_hints` (e.g. `ytmusic`, `spotify`). Each participant's Kopuz daemon resolves tracks against its own active source (Jellyfin, Navidrome, YouTube Music, Spotify, or local files).
 
-## 8. Self-Host Music Library (`LibraryService`)
+## 8. Friends, Presence & Sharing (`SocialService`)
+
+### Privacy Defaults
+
+All three privacy booleans live in `social_privacy_settings` and default to `false` for every user: `discoverable`, `share_now_playing`, and `allow_friend_requests`. `GetPrivacySettings` returns the stored row or all-false defaults. `UpdatePrivacySettings` is a replace-all update: proto3 booleans that are not set become `false`, so clients send the complete desired state.
+
+### Profile Discovery & Friendships
+
+- `SearchProfiles` returns at most 20 users with `discoverable = true`, excluding the caller. It matches `display_name ILIKE %query%` (with LIKE metacharacters escaped) or an exact case-insensitive email match when the query looks like an email. Blank queries return an empty list. Results expose `user_id`, `display_name`, `avatar_url`, and `relationship` (`none`, `friend`, `incoming_request`, or `outgoing_request`); email addresses are never returned.
+- `friendships` stores one canonical ordered pair `(user_low, user_high)` with `requested_by` and status `pending` or `accepted`.
+- `SendFriendRequest` requires an existing target other than the caller, with `discoverable = true` and `allow_friend_requests = true`. Existing accepted friendships and pending requests (in either direction) return `ALREADY_EXISTS`; a reverse pending request tells the caller to respond instead.
+- `RespondFriendRequest` is accepted only from the addressee (the party that is not `requested_by`) of a pending request. Accepting sets `accepted` and `responded_at`; rejecting deletes the pending row and returns a `rejected` `Friendship` without persisting it. `RemoveFriend` deletes an accepted pair. `ListFriends` returns accepted friends; `ListFriendRequests` returns incoming and outgoing pending requests.
+- Privacy changes affect discovery and new requests immediately, while accepted friendships remain until removed. Now-playing visibility is checked at read time.
+
+### Now Playing
+
+- `UpdateNowPlaying` requires `share_now_playing = true` and returns `FAILED_PRECONDITION` when sharing is disabled, except `clear = true`, which always deletes the caller's row. Field lengths are bounded (`source` <= 64 bytes, `track_key` <= 512, `title`/`artist`/`album` <= 512) and `position_ms` must be non-negative.
+- `social_now_playing` stores one row per user with `updated_at = NOW()` and nothing in Redis. `GetNowPlaying` is allowed for the caller or an accepted friend, requires the target's `share_now_playing = true` at read time, and returns `found = false` when the target has disabled sharing or the row is older than `SOCIAL_NOW_PLAYING_TTL_SECS` (default `600` seconds). `updated_at_unix_ms` is included.
+
+### Encrypted Playlist Shares
+
+- The server treats `ciphertext` as an opaque encrypted payload and never decrypts it. `CreatePlaylistShare` validates `title` (1 to 200 characters), non-empty `ciphertext` (at most 2 MiB), `nonce` (at most 64 bytes), `key_version`, and `expires_in_secs` (0 uses `PLAYLIST_SHARE_TTL_SECS`, default 90 days; negative values and values over 365 days are rejected). A user may hold at most 100 unrevoked, unexpired shares; past that `CreatePlaylistShare` returns `RESOURCE_EXHAUSTED`.
+- Each share gets a 32-byte random URL-safe base64 token and returns `url_path = /s/playlists/{token}`. `GetPlaylistShare` is public by token and returns `NOT_FOUND` when missing, revoked, or expired. `RevokePlaylistShare` requires auth and the owner; revoking someone else's token returns `NOT_FOUND`.
+- `GET /s/playlists/{token}` serves a small HTML handoff page that displays the escaped share title and links to `kopuz://playlist/share?token=...`. Any URL fragment (for example a client-side decryption key) is preserved by a tiny inline script and passed to Kopuz locally; missing or expired tokens return 404.
+
+### Public Jam Rooms
+
+- `jam_rooms.is_public` defaults to `FALSE`; existing rooms remain private after migration. `ListPublicJamRooms` requires authentication, returns only `is_public = TRUE` rooms that currently have at least one connected member (Redis presence), newest first (default limit 50, max 100), joins the host display name, and includes `invite_code`, `policy`, and `member_count`. Rooms are never deleted, so idle public rooms are not advertised; the newest 500 public rooms are considered per call. Joining still requires the invite code.
+
+### Social Configuration
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `SOCIAL_NOW_PLAYING_TTL_SECS` | `600` | Maximum age of a now-playing row before `GetNowPlaying` reports `found = false` |
+| `PLAYLIST_SHARE_TTL_SECS` | `7776000` (90 days) | Default playlist share lifetime when `expires_in_secs = 0` |
+
+## 9. Self-Host Music Library (`LibraryService`)
 
 Self-host mode turns a Kopuzer instance into a small personal music server for people running it on a NAS or home server: point it at a folder, and every authenticated Kopuz device can browse and stream it from anywhere. Accounts, devices, tokens, remote control, and E2EE sync are shared with the rest of the instance.
 
@@ -247,7 +286,7 @@ Self-host mode turns a Kopuzer instance into a small personal music server for p
 - Stored relative paths are validated to contain only normal components; before streaming, the path is joined to the canonical root, canonicalized, and checked with `starts_with(canonical_root)`, which blocks `..` traversal and symlinks that point outside the root.
 - Mount the music folder read-only in containers (`:ro`); Kopuzer only reads it. Self-host mode is per replica or shared volume, unlike the database-backed sync state.
 
-## 9. Opt-in Scrobble Relay (`ScrobbleService`)
+## 10. Opt-in Scrobble Relay (`ScrobbleService`)
 
 Devices can submit listens to the hub once and let the server forward them to Last.fm and ListenBrainz with retries. This is opt-in per user and is the one place where listen metadata is stored in plaintext.
 
@@ -272,9 +311,9 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 - **Backoff:** exponential delay starting at `SCROBBLE_RETRY_BASE_SECS` (default 30) for attempt 1, doubling per attempt, capped at `SCROBBLE_RETRY_MAX_SECS` (default 6 hours). After `SCROBBLE_MAX_ATTEMPTS` (default 8) the row becomes `failed`. Delivery failures set `last_error` and keep status `pending` until the next attempt; disabled settings or disabled services fail the row immediately. Worker interval is `SCROBBLE_WORKER_INTERVAL_SECS` (default 15) and batch size is `SCROBBLE_BATCH_SIZE` (default 50).
 - **Configuration:** `LASTFM_API_KEY` and `LASTFM_API_SECRET` supply the hub's Last.fm application credentials. `LASTFM_BASE_URL` and `LISTENBRAINZ_BASE_URL` can point at test doubles.
 
-## 10. Data Model & Redis Keyspace
+## 11. Data Model & Redis Keyspace
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000001_encrypted_backups.sql`, `migrations/20261218000003_self_host_library.sql`, `migrations/20261218000006_scrobble_relay.sql`)
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000001_encrypted_backups.sql`, `migrations/20261218000003_self_host_library.sql`, `migrations/20261218000006_scrobble_relay.sql`, `migrations/20261218000008_social.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -286,8 +325,12 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `sync_ops` | `server_seq BIGSERIAL` | Unique `(user_id, device_id, client_seq)`, index `(user_id, server_seq)` | Append-only E2EE op-log |
 | `sync_snapshots` | `(user_id, kind)` | Upsert per kind | Latest E2EE checkpoint / queue handoff blob |
 | `encrypted_backups` | `id UUID` | Indexes `(user_id, device_id, created_at DESC)` and `(user_id, created_at DESC)` | Retention-capped E2EE full library/settings backups per device |
-| `jam_rooms` | `id UUID` | Unique `invite_code` | Persistent Jam room metadata and JSONB playback/queue state |
+| `jam_rooms` | `id UUID` | Unique `invite_code`, partial public index on `is_public = TRUE` | Persistent Jam room metadata, `is_public` flag, and JSONB playback/queue state |
 | `library_tracks` | `id UUID` | Unique `relative_path`, indexes `(available, title)` and `(available, artist)` | Self-host music index (metadata, path, size, mtime, availability, scan timestamps) |
+| `social_privacy_settings` | `user_id UUID` | Partial index where `discoverable = TRUE` | Per-user privacy booleans, all default `FALSE` |
+| `friendships` | `(user_low, user_high)` | `CHECK (user_low < user_high)`, indexes on `user_high` and pending `requested_by` | Canonical friend requests and accepted friendships |
+| `social_now_playing` | `user_id UUID` | Index on `updated_at` | Latest track presence with read-time TTL |
+| `playlist_shares` | `token TEXT` | Indexes on `owner_user_id` and `expires_at` | Opaque encrypted playlist share payloads and expiry/revocation state |
 | `scrobble_settings` | `user_id UUID` | Defaults all off | Opt-in relay flags, usernames, and server-side Last.fm session key / ListenBrainz token |
 | `scrobble_queue` | `id UUID` | Partial unique `(user_id, service, client_id)` where `client_id <> ''`; indexes `(status, next_attempt_at)` and `(user_id, created_at DESC)` | Plaintext listen queue per service with attempts, `last_error`, and retry schedule |
 
@@ -309,7 +352,7 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
 
-## 11. Observability & Telemetry (Default OFF)
+## 12. Observability & Telemetry (Default OFF)
 
 Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METRICS_ENABLED` (default mirrors `OTEL_ENABLED`):
 
@@ -327,7 +370,7 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 
-## 12. Deployment & Operations
+## 13. Deployment & Operations
 
 - **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`.
 - **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources). Self-host mode is documented with a commented read-only music volume example and `SELF_HOST_*` environment variables.

@@ -413,7 +413,7 @@ mod tests {
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
         BackupConfig, Config, JwtConfig, OAuthConfig, PairingConfig, PasskeyConfig,
-        RateLimitConfig, ScrobbleConfig, SelfHostConfig, TelemetryConfig,
+        RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, TelemetryConfig,
     };
     use crate::db::tests::test_db;
     use crate::db::{Database, ScannedLibraryTrack};
@@ -515,6 +515,10 @@ mod tests {
                 music_dir: library.root().map(Path::to_path_buf),
                 scan_on_startup: false,
                 rescan_interval_secs: 0,
+            },
+            social: SocialConfig {
+                now_playing_ttl_secs: 600,
+                playlist_share_ttl_secs: 90 * 24 * 60 * 60,
             },
             pairing: PairingConfig {
                 ttl: Duration::from_secs(120),
