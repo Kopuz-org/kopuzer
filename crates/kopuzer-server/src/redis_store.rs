@@ -10,6 +10,10 @@ use redis::{AsyncCommands, Script};
 use serde::{Deserialize, Serialize};
 
 use crate::config::RateLimitConfig;
+use crate::pairing::{
+    CompleteOutcome, DeviceSubmission, FetchOutcome, PairingCompletion, StoredPairingSession,
+    SubmitOutcome,
+};
 
 const LOGIN_FAIL_LUA: &str = r#"
 local key = KEYS[1]
@@ -24,6 +28,137 @@ elseif current >= max_attempts then
 end
 local ttl = redis.call('TTL', key)
 return { current, ttl }
+"#;
+
+const CREATE_PAIRING_LUA: &str = r#"
+local session_key = KEYS[1]
+local token_key = KEYS[2]
+local code_key = KEYS[3]
+local ttl_ms = ARGV[2]
+local session_id = ARGV[3]
+
+if redis.call('EXISTS', token_key) == 1 or redis.call('EXISTS', code_key) == 1 then
+    return 0
+end
+redis.call('SET', session_key, ARGV[1], 'PX', ttl_ms)
+redis.call('SET', token_key, session_id, 'PX', ttl_ms)
+redis.call('SET', code_key, session_id, 'PX', ttl_ms)
+return 1
+"#;
+
+const PAIRING_CREATE_RATE_LUA: &str = r#"
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return current
+"#;
+
+const SUBMIT_PAIRING_LUA: &str = r#"
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return {0, ''}
+end
+local session = cjson.decode(raw)
+local now = tonumber(ARGV[1])
+local status = session['status']
+if status == 'expired' then
+    return {3, ''}
+end
+if status ~= 'completed' and now >= tonumber(session['expires_at_unix_ms']) then
+    return {3, ''}
+end
+if status == 'completed' then
+    return {4, raw}
+end
+if status == 'device_ready' then
+    if session['device_public_key'] == ARGV[4]
+        and session['device_name'] == ARGV[2]
+        and session['device_platform'] == ARGV[3] then
+        return {7, raw}
+    end
+    return {2, ''}
+end
+session['status'] = 'device_ready'
+session['device_name'] = ARGV[2]
+session['device_platform'] = ARGV[3]
+session['device_public_key'] = ARGV[4]
+session['submitted_at_unix_ms'] = tonumber(ARGV[5])
+local updated = cjson.encode(session)
+local pttl = redis.call('PTTL', KEYS[1])
+if pttl and pttl > 0 then
+    redis.call('SET', KEYS[1], updated, 'PX', pttl)
+else
+    redis.call('SET', KEYS[1], updated, 'KEEPTTL')
+end
+return {1, updated}
+"#;
+
+const COMPLETE_PAIRING_LUA: &str = r#"
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return {0, ''}
+end
+local session = cjson.decode(raw)
+if session['user_id'] ~= ARGV[2] then
+    return {5, ''}
+end
+local now = tonumber(ARGV[1])
+local status = session['status']
+if status == 'expired' then
+    return {3, ''}
+end
+if status ~= 'completed' and now >= tonumber(session['expires_at_unix_ms']) then
+    return {3, ''}
+end
+if status == 'completed' then
+    return {4, raw}
+end
+if status ~= 'device_ready' then
+    return {6, ''}
+end
+session['status'] = 'completed'
+session['ciphertext'] = ARGV[3]
+session['nonce'] = ARGV[4]
+session['key_version'] = tonumber(ARGV[5])
+session['completed_at_unix_ms'] = tonumber(ARGV[6])
+local updated = cjson.encode(session)
+local pttl = redis.call('PTTL', KEYS[1])
+if pttl and pttl > 0 then
+    redis.call('SET', KEYS[1], updated, 'PX', pttl)
+else
+    redis.call('SET', KEYS[1], updated, 'KEEPTTL')
+end
+return {1, updated}
+"#;
+
+const FETCH_PAIRING_LUA: &str = r#"
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return {0, ''}
+end
+local session = cjson.decode(raw)
+local now = tonumber(ARGV[1])
+local status = session['status']
+if status == 'expired' then
+    return {2, raw}
+end
+if status ~= 'completed' and now >= tonumber(session['expires_at_unix_ms']) then
+    return {2, raw}
+end
+if status ~= 'completed' then
+    return {1, raw}
+end
+redis.call('DEL', KEYS[1])
+local token = session['pairing_token']
+local code = session['pairing_code']
+if token and token ~= '' then
+    redis.call('DEL', 'kopuzer:pairing:token:' .. token)
+end
+if code and code ~= '' then
+    redis.call('DEL', 'kopuzer:pairing:code:' .. code)
+end
+return {3, raw}
 "#;
 
 const REMOVE_ONLINE_IF_CONN_LUA: &str = r#"
@@ -292,10 +427,198 @@ impl RedisStore {
         Ok(members)
     }
 
+    pub async fn jam_member_count(&self, room_id: &str) -> Result<usize> {
+        let mut conn = self.conn()?;
+        let count: usize = conn.hlen(jam_members_key(room_id)).await?;
+        Ok(count)
+    }
+
     pub async fn publish(&self, channel: &str, payload: &str) -> Result<usize> {
         let mut conn = self.conn()?;
         let subscribers: usize = conn.publish(channel, payload).await?;
         Ok(subscribers)
+    }
+
+    /// Increment the per-user pairing creation counter for abuse mitigation.
+    pub async fn record_pairing_creation(&self, user_id: &str, window_secs: u64) -> Result<u32> {
+        let mut conn = self.conn()?;
+        let script = Script::new(PAIRING_CREATE_RATE_LUA);
+        let count: u32 = script
+            .key(format!("kopuzer:pairing:create:{user_id}"))
+            .arg(window_secs)
+            .invoke_async(&mut conn)
+            .await?;
+        Ok(count)
+    }
+
+    /// Number of failed unauthenticated pairing lookups from `ip` in the
+    /// current window.
+    pub async fn pairing_misses(&self, ip: &str) -> Result<u32> {
+        let mut conn = self.conn()?;
+        let misses: Option<u32> = conn.get(pairing_miss_key(ip)).await?;
+        Ok(misses.unwrap_or(0))
+    }
+
+    /// Record a failed unauthenticated pairing lookup from `ip`.
+    pub async fn record_pairing_miss(&self, ip: &str, window_secs: u64) -> Result<u32> {
+        let mut conn = self.conn()?;
+        let script = Script::new(PAIRING_CREATE_RATE_LUA);
+        let count: u32 = script
+            .key(pairing_miss_key(ip))
+            .arg(window_secs)
+            .invoke_async(&mut conn)
+            .await?;
+        Ok(count)
+    }
+
+    /// Atomically create a session plus its token and code lookup keys.
+    /// Returns `false` when the generated token or code is already in use.
+    pub async fn create_pairing_session(
+        &self,
+        session: &StoredPairingSession,
+        ttl_ms: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn()?;
+        let encoded = serde_json::to_string(session)?;
+        let script = Script::new(CREATE_PAIRING_LUA);
+        let created: i32 = script
+            .key(pairing_session_key(&session.session_id))
+            .key(pairing_token_key(&session.pairing_token))
+            .key(pairing_code_key(&session.pairing_code))
+            .arg(encoded)
+            .arg(ttl_ms.max(1))
+            .arg(&session.session_id)
+            .invoke_async(&mut conn)
+            .await?;
+        Ok(created == 1)
+    }
+
+    pub async fn get_pairing_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<StoredPairingSession>> {
+        let mut conn = self.conn()?;
+        let raw: Option<String> = conn.get(pairing_session_key(session_id)).await?;
+        raw.map(|s| serde_json::from_str(&s).map_err(Into::into))
+            .transpose()
+    }
+
+    /// Resolve a session ID from a bearer token (preferred) or short code.
+    pub async fn resolve_pairing_session_id(
+        &self,
+        token: Option<&str>,
+        code: Option<&str>,
+    ) -> Result<Option<String>> {
+        let mut conn = self.conn()?;
+        if let Some(token) = token {
+            let id: Option<String> = conn.get(pairing_token_key(token)).await?;
+            if id.is_some() {
+                return Ok(id);
+            }
+        }
+        if let Some(code) = code {
+            let id: Option<String> = conn.get(pairing_code_key(code)).await?;
+            return Ok(id);
+        }
+        Ok(None)
+    }
+
+    /// Atomically check the session state and record the new device key.
+    pub async fn submit_pairing_device(
+        &self,
+        session_id: &str,
+        submission: &DeviceSubmission,
+    ) -> Result<SubmitOutcome> {
+        let mut conn = self.conn()?;
+        let script = Script::new(SUBMIT_PAIRING_LUA);
+        let (code, raw): (i32, String) = script
+            .key(pairing_session_key(session_id))
+            .arg(submission.submitted_at_unix_ms)
+            .arg(&submission.device_name)
+            .arg(&submission.device_platform)
+            .arg(&submission.public_key_b64)
+            .arg(submission.submitted_at_unix_ms)
+            .invoke_async(&mut conn)
+            .await?;
+        let session = if raw.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str::<StoredPairingSession>(&raw)?)
+        };
+        Ok(match code {
+            1 => match session {
+                Some(session) => SubmitOutcome::Updated(session),
+                None => SubmitOutcome::NotFound,
+            },
+            7 => match session {
+                Some(session) => SubmitOutcome::Idempotent(session),
+                None => SubmitOutcome::NotFound,
+            },
+            2 => SubmitOutcome::Conflict,
+            3 => SubmitOutcome::Expired,
+            4 => SubmitOutcome::AlreadyCompleted,
+            _ => SubmitOutcome::NotFound,
+        })
+    }
+
+    /// Atomically validate ownership and readiness, then store the sealed key.
+    pub async fn complete_pairing_session(
+        &self,
+        session_id: &str,
+        completion: &PairingCompletion,
+    ) -> Result<CompleteOutcome> {
+        let mut conn = self.conn()?;
+        let script = Script::new(COMPLETE_PAIRING_LUA);
+        let now_ms = completion.completed_at_unix_ms;
+        let (code, raw): (i32, String) = script
+            .key(pairing_session_key(session_id))
+            .arg(now_ms)
+            .arg(&completion.user_id)
+            .arg(&completion.ciphertext_b64)
+            .arg(&completion.nonce_b64)
+            .arg(completion.key_version)
+            .arg(completion.completed_at_unix_ms)
+            .invoke_async(&mut conn)
+            .await?;
+        let session = if raw.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str::<StoredPairingSession>(&raw)?)
+        };
+        Ok(match code {
+            1 => match session {
+                Some(session) => CompleteOutcome::Completed(Box::new(session)),
+                None => CompleteOutcome::NotFound,
+            },
+            3 => CompleteOutcome::Expired,
+            4 => CompleteOutcome::AlreadyCompleted,
+            5 => CompleteOutcome::NotOwner,
+            6 => CompleteOutcome::DeviceNotReady,
+            _ => CompleteOutcome::NotFound,
+        })
+    }
+
+    /// Return pending status without consuming; consume completed results once.
+    pub async fn fetch_pairing_result(&self, session_id: &str) -> Result<FetchOutcome> {
+        let mut conn = self.conn()?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let script = Script::new(FETCH_PAIRING_LUA);
+        let (code, raw): (i32, String) = script
+            .key(pairing_session_key(session_id))
+            .arg(now_ms)
+            .invoke_async(&mut conn)
+            .await?;
+        let session = if raw.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str::<StoredPairingSession>(&raw)?)
+        };
+        Ok(match code {
+            1 => session.map_or(FetchOutcome::NotFound, FetchOutcome::Pending),
+            2 => session.map_or(FetchOutcome::NotFound, FetchOutcome::Expired),
+            3 => session.map_or(FetchOutcome::NotFound, FetchOutcome::Completed),
+            _ => FetchOutcome::NotFound,
+        })
     }
 }
 
@@ -313,4 +636,51 @@ pub fn jam_room_channel(room_id: &str) -> String {
 
 fn jam_members_key(room_id: &str) -> String {
     format!("kopuzer:jam_members:{room_id}")
+}
+
+pub fn pairing_session_key(session_id: &str) -> String {
+    format!("kopuzer:pairing:session:{session_id}")
+}
+
+pub fn pairing_token_key(token: &str) -> String {
+    format!("kopuzer:pairing:token:{token}")
+}
+
+pub fn pairing_code_key(code: &str) -> String {
+    format!("kopuzer:pairing:code:{code}")
+}
+
+pub fn pairing_miss_key(ip: &str) -> String {
+    format!("kopuzer:pairing:miss:{ip}")
+}
+
+#[cfg(test)]
+impl RedisStore {
+    /// Connects to `KOPUZER_TEST_REDIS_URL`; tests that need Redis skip when
+    /// it is unset.
+    pub(crate) async fn test_redis() -> Option<Self> {
+        let url = std::env::var("KOPUZER_TEST_REDIS_URL").ok()?;
+        let store = Self::connect(
+            &url,
+            RateLimitConfig {
+                max_login_attempts: 3,
+                cooldown_secs: 3600,
+            },
+        )
+        .await
+        .expect("connect test redis");
+        store.ping().await.expect("ping test redis");
+        Some(store)
+    }
+
+    pub(crate) async fn test_del(&self, key: &str) -> Result<()> {
+        let mut conn = self.conn()?;
+        let _: usize = conn.del(key).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn test_ttl_ms(&self, key: &str) -> Result<i64> {
+        let mut conn = self.conn()?;
+        Ok(conn.pttl(key).await?)
+    }
 }

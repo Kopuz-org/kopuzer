@@ -1,10 +1,14 @@
 //! Tonic gRPC service implementations for Auth, E2EE Sync, Remote Control, Jam,
-//! opt-in listening stats, and the scrobble relay.
+//! opt-in listening stats, Social, and the scrobble relay.
 
 pub mod auth;
+pub mod backup;
 pub mod jam;
+pub mod library;
+pub mod pairing;
 pub mod remote;
 pub mod scrobble;
+pub mod social;
 pub mod stats;
 pub mod sync;
 
@@ -19,6 +23,7 @@ use crate::auth::{AuthenticatedUser, verify_access_token};
 use crate::config::Config;
 use crate::db::Database;
 use crate::redis_store::{RateLimitStatus, RedisStore};
+use crate::self_host::SelfHostLibrary;
 use crate::telemetry::Metrics;
 
 #[derive(Clone)]
@@ -29,6 +34,7 @@ pub struct AppState {
     pub oauth: OAuthVerifier,
     pub passkeys: PasskeyService,
     pub metrics: Arc<Metrics>,
+    pub library: Arc<SelfHostLibrary>,
 }
 
 impl AppState {
@@ -139,11 +145,13 @@ pub(crate) mod test_support {
     use crate::auth::oauth::OAuthVerifier;
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
-        Config, JwtConfig, OAuthConfig, PasskeyConfig, RateLimitConfig, ScrobbleConfig,
-        StatsConfig, TelemetryConfig,
+        BackupConfig, Config, JwtConfig, OAuthConfig, PairingConfig, PasskeyConfig,
+        RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, StatsConfig,
+        TelemetryConfig,
     };
     use crate::db::Database;
     use crate::redis_store::RedisStore;
+    use crate::self_host::SelfHostLibrary;
     use crate::telemetry::Metrics;
 
     /// Builds an `AppState` backed by the test database without requiring a
@@ -177,6 +185,18 @@ pub(crate) mod test_support {
             stats: StatsConfig {
                 recap_share_ttl_secs: 3600,
             },
+            social: SocialConfig {
+                now_playing_ttl_secs: 600,
+                playlist_share_ttl_secs: 90 * 24 * 60 * 60,
+            },
+            pairing: PairingConfig {
+                ttl: Duration::from_secs(120),
+            },
+            backup: BackupConfig {
+                max_bytes: 64 * 1024 * 1024,
+                max_per_device: 5,
+                max_per_user: 20,
+            },
             telemetry: TelemetryConfig {
                 otel_enabled: false,
                 otlp_endpoint: "http://127.0.0.1:4317".into(),
@@ -184,8 +204,12 @@ pub(crate) mod test_support {
                 prometheus_metrics_enabled: false,
                 json_logs: false,
             },
+            self_host: SelfHostConfig::default(),
             scrobble: ScrobbleConfig::default(),
         });
+        let library = Arc::new(
+            SelfHostLibrary::from_config(&config.self_host).expect("test self-host library"),
+        );
         AppState {
             config: Arc::clone(&config),
             db,
@@ -194,6 +218,7 @@ pub(crate) mod test_support {
             oauth: OAuthVerifier::new(OAuthConfig::default()).expect("test OAuth verifier"),
             passkeys: PasskeyService::new(&passkey).expect("test passkey service"),
             metrics: Arc::new(Metrics::new().expect("test metrics")),
+            library,
         }
     }
 

@@ -50,3 +50,4 @@ opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 prometheus = { workspace = true }
 url = { workspace = true }
+lofty = { workspace = true }
