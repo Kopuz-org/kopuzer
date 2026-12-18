@@ -169,6 +169,66 @@ pub struct OAuthUserInfo {
     pub avatar_url: Option<String>,
 }
 
+#[derive(Debug, Clone, FromRow)]
+pub struct ScrobbleSettingsRow {
+    pub user_id: Uuid,
+    pub enabled: bool,
+    pub lastfm_enabled: bool,
+    pub listenbrainz_enabled: bool,
+    pub lastfm_username: String,
+    pub lastfm_session_key: String,
+    pub listenbrainz_username: String,
+    pub listenbrainz_token: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewScrobbleSettings {
+    pub user_id: Uuid,
+    pub enabled: bool,
+    pub lastfm_enabled: bool,
+    pub listenbrainz_enabled: bool,
+    pub lastfm_username: String,
+    pub lastfm_session_key: String,
+    pub listenbrainz_username: String,
+    pub listenbrainz_token: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewScrobbleRecord {
+    pub artist: String,
+    pub track: String,
+    pub album: String,
+    pub album_artist: String,
+    pub played_at_unix_ms: i64,
+    pub duration_ms: i64,
+    pub musicbrainz_recording_id: String,
+    pub isrc: String,
+    pub client_id: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ScrobbleQueueRow {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub service: String,
+    pub client_id: String,
+    pub artist: String,
+    pub track: String,
+    pub album: String,
+    pub album_artist: String,
+    pub played_at_unix_ms: i64,
+    pub duration_ms: i64,
+    pub musicbrainz_recording_id: String,
+    pub isrc: String,
+    pub status: String,
+    pub attempts: i32,
+    pub last_error: String,
+    pub next_attempt_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub sent_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Clone)]
 pub struct Database {
     pool: PgPool,
@@ -928,6 +988,266 @@ impl Database {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub async fn get_scrobble_settings(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Option<ScrobbleSettingsRow>, DbError> {
+        let row = sqlx::query_as::<_, ScrobbleSettingsRow>(
+            r#"
+            SELECT user_id, enabled, lastfm_enabled, listenbrainz_enabled,
+                   lastfm_username, lastfm_session_key, listenbrainz_username,
+                   listenbrainz_token, updated_at
+            FROM scrobble_settings
+            WHERE user_id = $1
+            "#,
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn upsert_scrobble_settings(
+        &self,
+        settings: &NewScrobbleSettings,
+    ) -> Result<ScrobbleSettingsRow, DbError> {
+        let row = sqlx::query_as::<_, ScrobbleSettingsRow>(
+            r#"
+            INSERT INTO scrobble_settings (
+                user_id, enabled, lastfm_enabled, listenbrainz_enabled,
+                lastfm_username, lastfm_session_key, listenbrainz_username,
+                listenbrainz_token, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+            ON CONFLICT (user_id) DO UPDATE
+            SET enabled = EXCLUDED.enabled,
+                lastfm_enabled = EXCLUDED.lastfm_enabled,
+                listenbrainz_enabled = EXCLUDED.listenbrainz_enabled,
+                lastfm_username = EXCLUDED.lastfm_username,
+                lastfm_session_key = EXCLUDED.lastfm_session_key,
+                listenbrainz_username = EXCLUDED.listenbrainz_username,
+                listenbrainz_token = EXCLUDED.listenbrainz_token,
+                updated_at = NOW()
+            RETURNING user_id, enabled, lastfm_enabled, listenbrainz_enabled,
+                      lastfm_username, lastfm_session_key, listenbrainz_username,
+                      listenbrainz_token, updated_at
+            "#,
+        )
+        .bind(settings.user_id)
+        .bind(settings.enabled)
+        .bind(settings.lastfm_enabled)
+        .bind(settings.listenbrainz_enabled)
+        .bind(&settings.lastfm_username)
+        .bind(&settings.lastfm_session_key)
+        .bind(&settings.listenbrainz_username)
+        .bind(&settings.listenbrainz_token)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Queue each record for each enabled service in one transaction. Rows
+    /// with a non-empty `client_id` deduplicate per `(user_id, service,
+    /// client_id)`; rows without one are always inserted.
+    pub async fn enqueue_scrobbles(
+        &self,
+        user_id: Uuid,
+        services: &[&str],
+        records: &[NewScrobbleRecord],
+    ) -> Result<(u32, u32), DbError> {
+        let mut tx = self.pool.begin().await?;
+        let mut queued = 0u32;
+        let mut deduplicated = 0u32;
+
+        for service in services {
+            for record in records {
+                let inserted = sqlx::query_scalar::<_, Uuid>(
+                    r#"
+                    INSERT INTO scrobble_queue (
+                        id, user_id, service, client_id, artist, track, album,
+                        album_artist, played_at_unix_ms, duration_ms,
+                        musicbrainz_recording_id, isrc, status, attempts,
+                        last_error, next_attempt_at, created_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                            'pending', 0, '', NOW(), NOW())
+                    ON CONFLICT (user_id, service, client_id) WHERE client_id <> ''
+                    DO NOTHING
+                    RETURNING id
+                    "#,
+                )
+                .bind(Uuid::new_v4())
+                .bind(user_id)
+                .bind(*service)
+                .bind(&record.client_id)
+                .bind(&record.artist)
+                .bind(&record.track)
+                .bind(&record.album)
+                .bind(&record.album_artist)
+                .bind(record.played_at_unix_ms)
+                .bind(record.duration_ms)
+                .bind(&record.musicbrainz_recording_id)
+                .bind(&record.isrc)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                match inserted {
+                    Some(_) => queued += 1,
+                    None => deduplicated += 1,
+                }
+            }
+        }
+
+        tx.commit().await?;
+        Ok((queued, deduplicated))
+    }
+
+    pub async fn list_scrobble_queue(
+        &self,
+        user_id: Uuid,
+        status: &str,
+        limit: i64,
+    ) -> Result<Vec<ScrobbleQueueRow>, DbError> {
+        let rows = sqlx::query_as::<_, ScrobbleQueueRow>(
+            r#"
+            SELECT id, user_id, service, client_id, artist, track, album,
+                   album_artist, played_at_unix_ms, duration_ms,
+                   musicbrainz_recording_id, isrc, status, attempts, last_error,
+                   next_attempt_at, created_at, sent_at
+            FROM scrobble_queue
+            WHERE user_id = $1 AND ($2 = '' OR status = $2)
+            ORDER BY created_at DESC, id DESC
+            LIMIT $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(status)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Atomically claim due pending rows and increment their attempt counter.
+    /// Claim up to `limit` due rows. Claiming pushes `next_attempt_at` out by a
+    /// lease so the rows stop being due while they are delivered: otherwise
+    /// another replica, or the next worker tick, could claim and send the same
+    /// scrobble again. `mark_scrobble_*` settles each row; if the worker dies
+    /// first, the row becomes due again when the lease ends.
+    pub async fn claim_due_scrobbles(&self, limit: i64) -> Result<Vec<ScrobbleQueueRow>, DbError> {
+        let rows = sqlx::query_as::<_, ScrobbleQueueRow>(
+            r#"
+            WITH due AS (
+                SELECT id
+                FROM scrobble_queue
+                WHERE status = 'pending' AND next_attempt_at <= NOW()
+                ORDER BY next_attempt_at ASC, created_at ASC
+                LIMIT $1
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE scrobble_queue AS queue
+            SET attempts = queue.attempts + 1,
+                next_attempt_at = NOW() + INTERVAL '15 minutes'
+            FROM due
+            WHERE queue.id = due.id
+            RETURNING queue.id, queue.user_id, queue.service, queue.client_id,
+                      queue.artist, queue.track, queue.album, queue.album_artist,
+                      queue.played_at_unix_ms, queue.duration_ms,
+                      queue.musicbrainz_recording_id, queue.isrc, queue.status,
+                      queue.attempts, queue.last_error, queue.next_attempt_at,
+                      queue.created_at, queue.sent_at
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn mark_scrobble_sent(&self, id: Uuid) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE scrobble_queue
+            SET status = 'sent', sent_at = NOW(), last_error = ''
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_scrobble_retry(
+        &self,
+        id: Uuid,
+        next_attempt_at: DateTime<Utc>,
+        last_error: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE scrobble_queue
+            SET status = 'pending', next_attempt_at = $2, last_error = $3
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(next_attempt_at)
+        .bind(last_error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_scrobble_failed(&self, id: Uuid, last_error: &str) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE scrobble_queue
+            SET status = 'failed', last_error = $2
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(last_error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Requeue failed rows owned by `user_id`. An empty `ids` slice requeues
+    /// every failed row for that user.
+    pub async fn retry_failed_scrobbles(
+        &self,
+        user_id: Uuid,
+        ids: &[Uuid],
+    ) -> Result<u64, DbError> {
+        let result = if ids.is_empty() {
+            sqlx::query(
+                r#"
+                UPDATE scrobble_queue
+                SET status = 'pending', attempts = 0, next_attempt_at = NOW(), last_error = ''
+                WHERE user_id = $1 AND status = 'failed'
+                "#,
+            )
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE scrobble_queue
+                SET status = 'pending', attempts = 0, next_attempt_at = NOW(), last_error = ''
+                WHERE user_id = $1 AND status = 'failed' AND id = ANY($2)
+                "#,
+            )
+            .bind(user_id)
+            .bind(ids.to_vec())
+            .execute(&self.pool)
+            .await?
+        };
+        Ok(result.rows_affected())
     }
 }
 
