@@ -1,9 +1,10 @@
 //! Tonic gRPC service implementations for Auth, E2EE Sync, Remote Control, Jam,
-//! and opt-in listening stats.
+//! opt-in listening stats, and the scrobble relay.
 
 pub mod auth;
 pub mod jam;
 pub mod remote;
+pub mod scrobble;
 pub mod stats;
 pub mod sync;
 
@@ -138,8 +139,8 @@ pub(crate) mod test_support {
     use crate::auth::oauth::OAuthVerifier;
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
-        Config, JwtConfig, OAuthConfig, PasskeyConfig, RateLimitConfig, StatsConfig,
-        TelemetryConfig,
+        Config, JwtConfig, OAuthConfig, PasskeyConfig, RateLimitConfig, ScrobbleConfig,
+        StatsConfig, TelemetryConfig,
     };
     use crate::db::Database;
     use crate::redis_store::RedisStore;
@@ -183,6 +184,7 @@ pub(crate) mod test_support {
                 prometheus_metrics_enabled: false,
                 json_logs: false,
             },
+            scrobble: ScrobbleConfig::default(),
         });
         AppState {
             config: Arc::clone(&config),
