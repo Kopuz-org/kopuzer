@@ -427,6 +427,26 @@ impl RedisStore {
         Ok(count)
     }
 
+    /// Number of failed unauthenticated pairing lookups from `ip` in the
+    /// current window.
+    pub async fn pairing_misses(&self, ip: &str) -> Result<u32> {
+        let mut conn = self.conn.clone();
+        let misses: Option<u32> = conn.get(pairing_miss_key(ip)).await?;
+        Ok(misses.unwrap_or(0))
+    }
+
+    /// Record a failed unauthenticated pairing lookup from `ip`.
+    pub async fn record_pairing_miss(&self, ip: &str, window_secs: u64) -> Result<u32> {
+        let mut conn = self.conn.clone();
+        let script = Script::new(PAIRING_CREATE_RATE_LUA);
+        let count: u32 = script
+            .key(pairing_miss_key(ip))
+            .arg(window_secs)
+            .invoke_async(&mut conn)
+            .await?;
+        Ok(count)
+    }
+
     /// Atomically create a session plus its token and code lookup keys.
     /// Returns `false` when the generated token or code is already in use.
     pub async fn create_pairing_session(
@@ -606,6 +626,10 @@ pub fn pairing_code_key(code: &str) -> String {
     format!("kopuzer:pairing:code:{code}")
 }
 
+pub fn pairing_miss_key(ip: &str) -> String {
+    format!("kopuzer:pairing:miss:{ip}")
+}
+
 #[cfg(test)]
 impl RedisStore {
     /// Connects to `KOPUZER_TEST_REDIS_URL`; tests that need Redis skip when
@@ -623,6 +647,12 @@ impl RedisStore {
         .expect("connect test redis");
         store.ping().await.expect("ping test redis");
         Some(store)
+    }
+
+    pub(crate) async fn test_del(&self, key: &str) -> Result<()> {
+        let mut conn = self.conn.clone();
+        let _: usize = conn.del(key).await?;
+        Ok(())
     }
 
     pub(crate) async fn test_ttl_ms(&self, key: &str) -> Result<i64> {

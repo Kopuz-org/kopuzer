@@ -10,10 +10,11 @@ use uuid::Uuid;
 
 use crate::grpc::AppState;
 use crate::pairing::{
-    DeviceSubmission, PAIRING_CREATE_LIMIT, PAIRING_CREATE_WINDOW_SECS, PairingCompletion,
-    StoredPairingSession, StoredPairingStatus, encode_bytes, generate_pairing_code,
-    generate_pairing_token, normalize_pairing_code, qr_payload, validate_completion,
-    validate_pairing_token, validate_session_id, validate_submission,
+    DeviceSubmission, PAIRING_CREATE_LIMIT, PAIRING_CREATE_WINDOW_SECS, PAIRING_MISS_LIMIT,
+    PAIRING_MISS_WINDOW_SECS, PairingCompletion, StoredPairingSession, StoredPairingStatus,
+    encode_bytes, generate_pairing_code, generate_pairing_token, normalize_pairing_code,
+    qr_payload, validate_completion, validate_pairing_token, validate_session_id,
+    validate_submission,
 };
 
 #[derive(Clone)]
@@ -26,8 +27,12 @@ impl PairingGrpc {
         Self { state }
     }
 
+    /// Resolve the session a new device names by token or code. Lookups that
+    /// match nothing count against the client IP, and past
+    /// `PAIRING_MISS_LIMIT` the IP is refused until the window ends.
     async fn resolve_session_for_device(
         &self,
+        ip: &str,
         raw_token: &str,
         raw_code: &str,
     ) -> Result<String, Status> {
@@ -46,14 +51,38 @@ impl PairingGrpc {
                 "pairing_token or pairing_code is required",
             ));
         }
-        self.state
+        let misses = self
+            .state
+            .redis
+            .pairing_misses(ip)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        if misses >= PAIRING_MISS_LIMIT {
+            self.state.metrics.rate_limit_blocks_total.inc();
+            return Err(too_many_misses());
+        }
+        let resolved = self
+            .state
             .redis
             .resolve_pairing_session_id(token.as_deref(), code.as_deref())
             .await
-            .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| {
-                Status::not_found("pairing session not found, expired, or already consumed")
-            })
+            .map_err(|e| Status::internal(e.to_string()))?;
+        if let Some(session_id) = resolved {
+            return Ok(session_id);
+        }
+        let misses = self
+            .state
+            .redis
+            .record_pairing_miss(ip, PAIRING_MISS_WINDOW_SECS)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        if misses >= PAIRING_MISS_LIMIT {
+            self.state.metrics.rate_limit_blocks_total.inc();
+            return Err(too_many_misses());
+        }
+        Err(Status::not_found(
+            "pairing session not found, expired, or already consumed",
+        ))
     }
 }
 
@@ -133,12 +162,13 @@ impl PairingService for PairingGrpc {
         &self,
         request: Request<SubmitNewDeviceRequest>,
     ) -> Result<Response<PairingSession>, Status> {
+        let ip = self.state.client_ip(&request);
         let req = request.into_inner();
         let (device_name, device_platform) =
             validate_submission(req.device_name, req.device_platform, &req.public_key)
                 .map_err(Status::invalid_argument)?;
         let session_id = self
-            .resolve_session_for_device(&req.pairing_token, &req.pairing_code)
+            .resolve_session_for_device(&ip, &req.pairing_token, &req.pairing_code)
             .await?;
         let now_ms = Utc::now().timestamp_millis();
         let submission = DeviceSubmission {
@@ -248,9 +278,10 @@ impl PairingService for PairingGrpc {
         &self,
         request: Request<FetchPairingResultRequest>,
     ) -> Result<Response<PairingResult>, Status> {
+        let ip = self.state.client_ip(&request);
         let req = request.into_inner();
         let session_id = self
-            .resolve_session_for_device(&req.pairing_token, &req.pairing_code)
+            .resolve_session_for_device(&ip, &req.pairing_token, &req.pairing_code)
             .await?;
         let now_ms = Utc::now().timestamp_millis();
         let outcome = self
@@ -274,6 +305,16 @@ impl PairingService for PairingGrpc {
             )),
         }
     }
+}
+
+fn too_many_misses() -> Status {
+    let mut status = Status::resource_exhausted(format!(
+        "too many unknown pairing codes from this IP; try again in {PAIRING_MISS_WINDOW_SECS}s"
+    ));
+    if let Ok(value) = PAIRING_MISS_WINDOW_SECS.to_string().parse() {
+        status.metadata_mut().insert("retry-after", value);
+    }
+    status
 }
 
 fn status_to_proto(status: StoredPairingStatus) -> PairingStatus {
@@ -364,18 +405,24 @@ mod tests {
     use crate::grpc::AppState;
     use crate::pairing::PAIRING_CODE_ALPHABET;
     use crate::redis_store::{
-        RedisStore, pairing_code_key, pairing_session_key, pairing_token_key,
+        RedisStore, pairing_code_key, pairing_miss_key, pairing_session_key, pairing_token_key,
     };
     use crate::telemetry::Metrics;
 
     async fn test_state(ttl: Duration) -> Option<(PairingGrpc, AppState)> {
         let redis = RedisStore::test_redis().await?;
+        // Requests without x-forwarded-for share the "unknown" IP; clear its
+        // miss counter so earlier runs cannot trip the lookup limit.
+        redis
+            .test_del(&pairing_miss_key("unknown"))
+            .await
+            .expect("clear miss counter");
         let config = Config {
             grpc_addr: "127.0.0.1:0".parse().expect("grpc addr"),
             http_addr: "127.0.0.1:0".parse().expect("http addr"),
             database_url: String::new(),
             redis_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: true,
             jwt: JwtConfig {
                 secret: "0123456789abcdef0123456789abcdef".into(),
                 issuer: "kopuzer-test".into(),
@@ -863,6 +910,55 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(complete.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn unknown_codes_are_rate_limited_per_ip() {
+        let Some((grpc, state)) = test_state(Duration::from_secs(120)).await else {
+            return;
+        };
+        let ip = format!("198.51.100.{}", rand::random::<u8>());
+        state.redis.test_del(&pairing_miss_key(&ip)).await.unwrap();
+        let from_ip = |code: &str| {
+            let mut request = Request::new(submit_request("", code, "Phone", "android", &[1; 32]));
+            request.metadata_mut().insert(
+                "x-forwarded-for",
+                MetadataValue::try_from(ip.as_str()).unwrap(),
+            );
+            request
+        };
+        for _ in 0..PAIRING_MISS_LIMIT - 1 {
+            let miss = grpc
+                .submit_new_device(from_ip("ZZZZZZZZ"))
+                .await
+                .unwrap_err();
+            assert_eq!(miss.code(), tonic::Code::NotFound);
+        }
+        let limited = grpc
+            .submit_new_device(from_ip("ZZZZZZZZ"))
+            .await
+            .unwrap_err();
+        assert_eq!(limited.code(), tonic::Code::ResourceExhausted);
+
+        // Once blocked, even a valid code is refused from that IP.
+        let owner = Uuid::new_v4();
+        let created = create(&grpc, &state, owner).await;
+        let blocked = grpc
+            .submit_new_device(from_ip(&created.pairing_code))
+            .await
+            .unwrap_err();
+        assert_eq!(blocked.code(), tonic::Code::ResourceExhausted);
+        // Other clients are unaffected.
+        grpc.submit_new_device(Request::new(submit_request(
+            "",
+            &created.pairing_code,
+            "Phone",
+            "android",
+            &[1; 32],
+        )))
+        .await
+        .expect("other IP submits");
+        state.redis.test_del(&pairing_miss_key(&ip)).await.unwrap();
     }
 
     #[tokio::test]

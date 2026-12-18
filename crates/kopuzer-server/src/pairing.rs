@@ -21,6 +21,11 @@ pub const MAX_SESSION_ID_LEN: usize = 128;
 /// Per-user pairing session creation limit within `PAIRING_CREATE_WINDOW_SECS`.
 pub const PAIRING_CREATE_LIMIT: u32 = 30;
 pub const PAIRING_CREATE_WINDOW_SECS: u64 = 60;
+/// Unauthenticated lookups by token or code that match no session, per client
+/// IP within `PAIRING_MISS_WINDOW_SECS`. The 8-character code is short enough
+/// that unthrottled guessing could hijack a live session with an attacker key.
+pub const PAIRING_MISS_LIMIT: u32 = 20;
+pub const PAIRING_MISS_WINDOW_SECS: u64 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
