@@ -28,6 +28,8 @@ pub enum DbError {
     Precondition(String),
     #[error("{0}")]
     PermissionDenied(String),
+    #[error("{0}")]
+    QuotaExceeded(String),
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 }
@@ -976,7 +978,7 @@ impl Database {
             LIMIT $1
             "#,
         )
-        .bind(limit.clamp(1, 100))
+        .bind(limit.clamp(1, 500))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
@@ -1405,15 +1407,23 @@ impl Database {
         Ok(row)
     }
 
+    /// Store a share unless the owner already has `max_active` unrevoked,
+    /// unexpired shares. The count and insert are one statement; concurrent
+    /// creates can overshoot by a few, which is fine for an abuse cap.
     pub async fn create_playlist_share(
         &self,
         share: &NewPlaylistShare<'_>,
+        max_active: i64,
     ) -> Result<PlaylistShareRow, DbError> {
         let row = sqlx::query_as::<_, PlaylistShareRow>(
             r#"
             INSERT INTO playlist_shares
                 (token, owner_user_id, title, ciphertext, nonce, key_version, expires_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            SELECT $1, $2, $3, $4, $5, $6, $7
+            WHERE (
+                SELECT COUNT(*) FROM playlist_shares
+                WHERE owner_user_id = $2 AND revoked_at IS NULL AND expires_at > NOW()
+            ) < $8
             RETURNING token, owner_user_id, title, ciphertext, nonce, key_version, created_at, expires_at, revoked_at
             "#,
         )
@@ -1424,9 +1434,14 @@ impl Database {
         .bind(share.nonce)
         .bind(share.key_version)
         .bind(share.expires_at)
-        .fetch_one(&self.pool)
+        .bind(max_active)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(row)
+        row.ok_or_else(|| {
+            DbError::QuotaExceeded(format!(
+                "at most {max_active} active playlist shares per user; revoke one first"
+            ))
+        })
     }
 
     pub async fn get_active_playlist_share(

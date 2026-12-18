@@ -30,6 +30,11 @@ const MAX_PLAYLIST_SHARE_SECS: i64 = 365 * 24 * 60 * 60;
 const DEFAULT_PLAYLIST_SHARE_TTL_SECS: i64 = 90 * 24 * 60 * 60;
 const DEFAULT_PUBLIC_JAM_ROOM_LIMIT: u32 = 50;
 const MAX_PUBLIC_JAM_ROOM_LIMIT: u32 = 100;
+/// Unrevoked, unexpired shares one user may hold; each can carry 2 MiB.
+const MAX_ACTIVE_PLAYLIST_SHARES: i64 = 100;
+/// Public rooms read from PostgreSQL per page before dropping the ones with
+/// no connected members: rooms are never deleted, so most may be idle.
+const PUBLIC_JAM_ROOM_CANDIDATES: i64 = 500;
 
 #[derive(Clone)]
 pub struct SocialGrpc {
@@ -61,6 +66,7 @@ fn map_db_error(err: DbError) -> Status {
         DbError::Conflict(message) => Status::already_exists(message),
         DbError::Precondition(message) => Status::failed_precondition(message),
         DbError::PermissionDenied(message) => Status::permission_denied(message),
+        DbError::QuotaExceeded(message) => Status::resource_exhausted(message),
         other => Status::internal(other.to_string()),
     }
 }
@@ -474,15 +480,18 @@ impl SocialService for SocialGrpc {
         let row = self
             .state
             .db
-            .create_playlist_share(&NewPlaylistShare {
-                token: &token,
-                owner_user_id: auth.user_id,
-                title: &valid.title,
-                ciphertext: &req.ciphertext,
-                nonce: &req.nonce,
-                key_version: req.key_version as i32,
-                expires_at,
-            })
+            .create_playlist_share(
+                &NewPlaylistShare {
+                    token: &token,
+                    owner_user_id: auth.user_id,
+                    title: &valid.title,
+                    ciphertext: &req.ciphertext,
+                    nonce: &req.nonce,
+                    key_version: req.key_version as i32,
+                    expires_at,
+                },
+                MAX_ACTIVE_PLAYLIST_SHARES,
+            )
             .await
             .map_err(map_db_error)?;
         Ok(Response::new(PlaylistShare {
@@ -543,16 +552,33 @@ impl SocialService for SocialGrpc {
     ) -> Result<Response<ListPublicJamRoomsResponse>, Status> {
         let _auth = self.state.authenticate(&request)?;
         let limit = public_room_limit(request.into_inner().limit);
-        let rows = self
+        // Rooms are never deleted, so list only those with someone connected.
+        let candidates = self
             .state
             .db
-            .list_public_jam_rooms(limit)
+            .list_public_jam_rooms(PUBLIC_JAM_ROOM_CANDIDATES)
             .await
             .map_err(map_db_error)?;
+        let ids: Vec<String> = candidates.iter().map(|row| row.id.to_string()).collect();
+        let counts = futures_util::future::join_all(
+            ids.iter().map(|id| self.state.redis.jam_member_count(id)),
+        )
+        .await;
+        let mut live = Vec::new();
+        for (row, count) in candidates.into_iter().zip(counts) {
+            let count = count.map_err(|e| Status::internal(e.to_string()))?;
+            if count > 0 {
+                live.push((row, count));
+            }
+            if live.len() as i64 >= limit {
+                break;
+            }
+        }
         Ok(Response::new(ListPublicJamRoomsResponse {
-            rooms: rows
+            rooms: live
                 .into_iter()
-                .map(|row| PublicJamRoom {
+                .map(|(row, count)| PublicJamRoom {
+                    member_count: u32::try_from(count).unwrap_or(u32::MAX),
                     room_id: row.id.to_string(),
                     invite_code: row.invite_code,
                     name: row.name,
@@ -1107,6 +1133,41 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn active_playlist_shares_are_capped_per_owner() {
+        let Some(db) = test_db().await else { return };
+        let owner = social_user(&db, "Share Hoarder").await;
+        let share = |token: &str, expires_at| {
+            (
+                token.to_string(),
+                NewPlaylistShare {
+                    token: "",
+                    owner_user_id: owner,
+                    title: "Mix",
+                    ciphertext: &[1],
+                    nonce: &[],
+                    key_version: 1,
+                    expires_at,
+                },
+            )
+        };
+        let mut tokens = Vec::new();
+        for _ in 0..2 {
+            let (token, mut new) = share(&generate_share_token(), Utc::now() + Duration::hours(1));
+            new.token = &token;
+            db.create_playlist_share(&new, 2).await.unwrap();
+            tokens.push(token);
+        }
+        let (token, mut new) = share(&generate_share_token(), Utc::now() + Duration::hours(1));
+        new.token = &token;
+        let err = db.create_playlist_share(&new, 2).await.unwrap_err();
+        assert_eq!(map_db_error(err).code(), tonic::Code::ResourceExhausted);
+
+        // Revoking one frees a slot.
+        assert!(db.revoke_playlist_share(&tokens[0], owner).await.unwrap());
+        db.create_playlist_share(&new, 2).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn playlist_shares_are_public_until_revoked_or_expired() {
         let Some(db) = test_db().await else { return };
         let owner = social_user(&db, "Playlist Owner").await;
@@ -1114,15 +1175,18 @@ mod integration_tests {
         let token = generate_share_token();
         let expires_at = Utc::now() + Duration::hours(1);
         let row = db
-            .create_playlist_share(&NewPlaylistShare {
-                token: &token,
-                owner_user_id: owner,
-                title: "Road Trip",
-                ciphertext: &[1, 2, 3, 4],
-                nonce: &[5; 12],
-                key_version: 3,
-                expires_at,
-            })
+            .create_playlist_share(
+                &NewPlaylistShare {
+                    token: &token,
+                    owner_user_id: owner,
+                    title: "Road Trip",
+                    ciphertext: &[1, 2, 3, 4],
+                    nonce: &[5; 12],
+                    key_version: 3,
+                    expires_at,
+                },
+                100,
+            )
             .await
             .unwrap();
         assert_eq!(row.token, token);
@@ -1157,15 +1221,18 @@ mod integration_tests {
         assert!(!db.revoke_playlist_share(&token, owner).await.unwrap());
 
         let expired_token = generate_share_token();
-        db.create_playlist_share(&NewPlaylistShare {
-            token: &expired_token,
-            owner_user_id: owner,
-            title: "Expired",
-            ciphertext: &[9, 9],
-            nonce: &[1; 12],
-            key_version: 1,
-            expires_at: Utc::now() - Duration::seconds(5),
-        })
+        db.create_playlist_share(
+            &NewPlaylistShare {
+                token: &expired_token,
+                owner_user_id: owner,
+                title: "Expired",
+                ciphertext: &[9, 9],
+                nonce: &[1; 12],
+                key_version: 1,
+                expires_at: Utc::now() - Duration::seconds(5),
+            },
+            100,
+        )
         .await
         .unwrap();
         assert!(

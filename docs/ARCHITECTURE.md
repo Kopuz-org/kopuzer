@@ -201,13 +201,13 @@ All three privacy booleans live in `social_privacy_settings` and default to `fal
 
 ### Encrypted Playlist Shares
 
-- The server treats `ciphertext` as an opaque encrypted payload and never decrypts it. `CreatePlaylistShare` validates `title` (1 to 200 characters), non-empty `ciphertext` (at most 2 MiB), `nonce` (at most 64 bytes), `key_version`, and `expires_in_secs` (0 uses `PLAYLIST_SHARE_TTL_SECS`, default 90 days; negative values and values over 365 days are rejected).
+- The server treats `ciphertext` as an opaque encrypted payload and never decrypts it. `CreatePlaylistShare` validates `title` (1 to 200 characters), non-empty `ciphertext` (at most 2 MiB), `nonce` (at most 64 bytes), `key_version`, and `expires_in_secs` (0 uses `PLAYLIST_SHARE_TTL_SECS`, default 90 days; negative values and values over 365 days are rejected). A user may hold at most 100 unrevoked, unexpired shares; past that `CreatePlaylistShare` returns `RESOURCE_EXHAUSTED`.
 - Each share gets a 32-byte random URL-safe base64 token and returns `url_path = /s/playlists/{token}`. `GetPlaylistShare` is public by token and returns `NOT_FOUND` when missing, revoked, or expired. `RevokePlaylistShare` requires auth and the owner; revoking someone else's token returns `NOT_FOUND`.
 - `GET /s/playlists/{token}` serves a small HTML handoff page that displays the escaped share title and links to `kopuz://playlist/share?token=...`. Any URL fragment (for example a client-side decryption key) is preserved by a tiny inline script and passed to Kopuz locally; missing or expired tokens return 404.
 
 ### Public Jam Rooms
 
-- `jam_rooms.is_public` defaults to `FALSE`; existing rooms remain private after migration. `ListPublicJamRooms` requires authentication, returns only `is_public = TRUE` rooms newest first (default limit 50, max 100), joins the host display name, and includes `invite_code` and `policy`. Joining still requires the invite code.
+- `jam_rooms.is_public` defaults to `FALSE`; existing rooms remain private after migration. `ListPublicJamRooms` requires authentication, returns only `is_public = TRUE` rooms that currently have at least one connected member (Redis presence), newest first (default limit 50, max 100), joins the host display name, and includes `invite_code`, `policy`, and `member_count`. Rooms are never deleted, so idle public rooms are not advertised; the newest 500 public rooms are considered per call. Joining still requires the invite code.
 
 ### Social Configuration
 

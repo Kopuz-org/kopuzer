@@ -176,6 +176,8 @@ message PublicJamRoom {
   string host_display_name = 5;
   int32 policy = 6;
   int64 created_at_unix_ms = 7;
+  // Members currently connected to the room. Rooms with none are not listed.
+  uint32 member_count = 8;
 }
 
 message ListPublicJamRoomsResponse {
