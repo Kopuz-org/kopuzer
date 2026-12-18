@@ -27,7 +27,7 @@ const MAX_TAG: usize = 64;
 /// The device a write is recorded under. It must be the one the access token
 /// was issued to: otherwise a session could push ops as another device, and
 /// that device would skip them as its own echoes.
-fn writing_device(auth_device: String, claimed: &str) -> Result<String, Status> {
+pub(crate) fn writing_device(auth_device: String, claimed: &str) -> Result<String, Status> {
     let claimed = claimed.trim();
     if claimed.is_empty() || claimed == auth_device {
         return Ok(auth_device);
