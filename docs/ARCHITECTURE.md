@@ -141,6 +141,10 @@ Kopuz encrypts each op with AES-256-GCM under a key derived from the account key
 | `favorites` | `favorite_set { source, track_key, favorited }` | LWW per `(source, track_key)` on `(hlc_ms, device_id)`; unfavorites are tombstones so they do not resurrect |
 | `play_counts` | `play_count_sync { source, track_key, count, last_played_at }` | LWW per `(source, track_key)`, counts merged as a maximum |
 | `listens` | `listen_recorded { source, track_key, played_at, title, artist, album, ... }` | Append-only; the client deduplicates on import (sent once the Kopuz listening log lands) |
+| `playlists` | Versioned playlist create/update/delete and track entry put/move/delete payloads with stable UUIDs, fractional order keys, and tombstones | LWW meta and entry content/order registers on `(hlc_ms, device_id, client_seq)`; tombstones are retained; equal order keys break ties on entry id |
+| `playlist_folders` | Versioned folder create/update/move/delete and playlist membership set/move/remove payloads | LWW folder and membership registers with the same comparator; tombstones are retained; missing or cyclic parents and deleted folders resolve to root deterministically |
+
+The complete versioned JSON schemas, encryption constraints, merge rules, limits, and examples for the `playlists` and `playlist_folders` namespaces are specified in `docs/SYNC_PAYLOADS.md`. Queue handoff uses snapshot kind `queue-handoff-v1` for the latest active queue and `queue-handoff-v1:<device_id>` per device (the full kind must stay within 64 bytes); its payload and restore rules are also specified in `docs/SYNC_PAYLOADS.md`.
 
 The portable profile (sources without credentials, themes, layout, playback and lyrics settings, Marketplace plugins) is one snapshot of kind `gpui-profile-v1`, restored on first contact and overwritten when it changes locally.
 
