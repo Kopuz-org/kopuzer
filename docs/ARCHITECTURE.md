@@ -46,7 +46,7 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `ScrobbleService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `ScrobbleService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
 | `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
@@ -58,6 +58,7 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `AuthService` | `RegisterWithPassword`, `LoginWithPassword`, `BeginOauth`, `CompleteOauth`, `BeginPasskeyLogin`, `FinishPasskeyLogin`, `RefreshToken`, `Logout` | Unary | Public (rate-limited on login) |
 | `AuthService` | `BeginPasskeyRegistration`, `FinishPasskeyRegistration`, `ListPasskeys`, `DeletePasskey`, `GetProfile`, `RegisterDevice`, `ListDevices`, `RevokeDevice` | Unary | Bearer JWT |
 | `SyncService` | `PushOps`, `PullOps`, `PutSnapshot`, `GetSnapshot`, `WatchOps` | Server stream (`WatchOps`) | Bearer JWT |
+| `BackupService` | `UploadBackup`, `ListBackups`, `GetBackup`, `DeleteBackup` | Unary | Bearer JWT |
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
 | `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
 | `ScrobbleService` | `GetSettings`, `UpdateSettings`, `SubmitScrobbles`, `ListScrobbleQueue`, `RetryScrobbles` | Unary | Bearer JWT |
@@ -150,6 +151,15 @@ The complete versioned JSON schemas, encryption constraints, merge rules, limits
 
 The portable profile (sources without credentials, themes, layout, playback and lyrics settings, Marketplace plugins) is one snapshot of kind `gpui-profile-v1`, restored on first contact and overwritten when it changes locally.
 
+### Encrypted Full Backups (`BackupService`)
+
+`BackupService` lets a device upload an opaque E2EE backup of its whole library database and settings and restore it on a new install, using the same account key as sync. The server stores only ciphertext and never decrypts backup payloads.
+
+- `UploadBackup(device_id, label, schema_version, ciphertext, nonce, key_version)`: `device_id` follows the same binding rule as sync writes (empty uses the token device, a different claimed device returns `PERMISSION_DENIED`, and an empty token device accepts the claimed one). Ciphertext must be 1 byte to `BACKUP_MAX_BYTES` (default 64 MiB), the nonce at most 64 bytes, the label at most 128 bytes, and `key_version` at least 1. Retention keeps the newest `BACKUP_MAX_PER_DEVICE` (default 5, minimum 1) backups per `(user_id, device_id)` and deletes older rows in the same transaction as the insert. Because a token without a device may claim any `device_id`, a user may also hold at most `BACKUP_MAX_PER_USER` (default 20) backups in total; an upload that would exceed it after per-device trimming stores nothing and returns `RESOURCE_EXHAUSTED`. The `BackupService` accepts gRPC messages up to `BACKUP_MAX_BYTES` plus 64 KiB.
+- `ListBackups(device_id)`: Returns metadata newest first, optionally filtered to one device.
+- `GetBackup(id)`: Returns `found`, metadata, ciphertext, and nonce, enforcing ownership.
+- `DeleteBackup(id)`: Deletes a backup owned by the caller, returning `NOT_FOUND` otherwise.
+
 ## 6. Anywhere Remote Control (`RemoteControlService`)
 
 1. Each online Kopuz daemon opens a bidirectional `ConnectDevice` gRPC stream and sends `DeviceHello { device_id, name, platform, public_key }`.
@@ -210,7 +220,7 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 
 ## 9. Data Model & Redis Keyspace
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000006_scrobble_relay.sql`)
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000001_encrypted_backups.sql`, `migrations/20261218000006_scrobble_relay.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -221,6 +231,7 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `refresh_tokens` | `id UUID` | Unique `token_hash`, index `user_id` | Rotating SHA-256 refresh tokens bound to device |
 | `sync_ops` | `server_seq BIGSERIAL` | Unique `(user_id, device_id, client_seq)`, index `(user_id, server_seq)` | Append-only E2EE op-log |
 | `sync_snapshots` | `(user_id, kind)` | Upsert per kind | Latest E2EE checkpoint / queue handoff blob |
+| `encrypted_backups` | `id UUID` | Indexes `(user_id, device_id, created_at DESC)` and `(user_id, created_at DESC)` | Retention-capped E2EE full library/settings backups per device |
 | `jam_rooms` | `id UUID` | Unique `invite_code` | Persistent Jam room metadata and JSONB playback/queue state |
 | `scrobble_settings` | `user_id UUID` | Defaults all off | Opt-in relay flags, usernames, and server-side Last.fm session key / ListenBrainz token |
 | `scrobble_queue` | `id UUID` | Partial unique `(user_id, service, client_id)` where `client_id <> ''`; indexes `(status, next_attempt_at)` and `(user_id, created_at DESC)` | Plaintext listen queue per service with attempts, `last_error`, and retry schedule |
@@ -250,6 +261,8 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_auth_failures_total`
   - `kopuzer_rate_limit_blocks_total`
   - `kopuzer_sync_ops_pushed_total`
+  - `kopuzer_backups_uploaded_total`
+  - `kopuzer_backups_deleted_total`
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 

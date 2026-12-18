@@ -11,7 +11,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Scrobble)
+      - "50051:50051" # gRPC (Auth, Sync, Backup, RemoteControl, Jam, Scrobble)
       - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks)
     environment:
       KOPUZER_GRPC_ADDR: 0.0.0.0:50051
@@ -22,6 +22,10 @@ services:
       JWT_ISSUER: ${JWT_ISSUER:-kopuzer}
       RATE_LIMIT_MAX_LOGIN_ATTEMPTS: ${RATE_LIMIT_MAX_LOGIN_ATTEMPTS:-3}
       RATE_LIMIT_COOLDOWN_SECS: ${RATE_LIMIT_COOLDOWN_SECS:-3600}
+      # Encrypted full backups
+      BACKUP_MAX_BYTES: ${BACKUP_MAX_BYTES:-67108864}
+      BACKUP_MAX_PER_DEVICE: ${BACKUP_MAX_PER_DEVICE:-5}
+      BACKUP_MAX_PER_USER: ${BACKUP_MAX_PER_USER:-20}
       # OAuth providers (optional; omit to disable)
       OAUTH_GOOGLE_CLIENT_ID: ${OAUTH_GOOGLE_CLIENT_ID:-}
       OAUTH_GOOGLE_CLIENT_SECRET: ${OAUTH_GOOGLE_CLIENT_SECRET:-}
