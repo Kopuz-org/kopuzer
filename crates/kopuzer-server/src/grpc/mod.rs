@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod backup;
 pub mod jam;
+pub mod library;
 pub mod pairing;
 pub mod remote;
 pub mod scrobble;
@@ -19,6 +20,7 @@ use crate::auth::{AuthenticatedUser, verify_access_token};
 use crate::config::Config;
 use crate::db::Database;
 use crate::redis_store::{RateLimitStatus, RedisStore};
+use crate::self_host::SelfHostLibrary;
 use crate::telemetry::Metrics;
 
 #[derive(Clone)]
@@ -29,6 +31,7 @@ pub struct AppState {
     pub oauth: OAuthVerifier,
     pub passkeys: PasskeyService,
     pub metrics: Arc<Metrics>,
+    pub library: Arc<SelfHostLibrary>,
 }
 
 impl AppState {

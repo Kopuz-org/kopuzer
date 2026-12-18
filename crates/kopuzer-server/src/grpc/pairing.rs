@@ -399,7 +399,7 @@ mod tests {
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
         BackupConfig, Config, JwtConfig, OAuthConfig, PairingConfig, PasskeyConfig,
-        RateLimitConfig, ScrobbleConfig, TelemetryConfig,
+        RateLimitConfig, ScrobbleConfig, SelfHostConfig, TelemetryConfig,
     };
     use crate::db::Database;
     use crate::grpc::AppState;
@@ -407,6 +407,7 @@ mod tests {
     use crate::redis_store::{
         RedisStore, pairing_code_key, pairing_miss_key, pairing_session_key, pairing_token_key,
     };
+    use crate::self_host::SelfHostLibrary;
     use crate::telemetry::Metrics;
 
     async fn test_state(ttl: Duration) -> Option<(PairingGrpc, AppState)> {
@@ -453,8 +454,15 @@ mod tests {
                 prometheus_metrics_enabled: false,
                 json_logs: false,
             },
+            self_host: SelfHostConfig {
+                music_dir: None,
+                scan_on_startup: false,
+                rescan_interval_secs: 0,
+            },
             scrobble: ScrobbleConfig::default(),
         };
+        let library =
+            Arc::new(SelfHostLibrary::from_config(&config.self_host).expect("self-host library"));
         let oauth = OAuthVerifier::new(config.oauth.clone()).expect("oauth verifier");
         let passkeys = PasskeyService::new(&config.passkey).expect("passkey service");
         let metrics = Arc::new(Metrics::new().expect("metrics"));
@@ -465,6 +473,7 @@ mod tests {
             oauth,
             passkeys,
             metrics,
+            library,
         };
         Some((PairingGrpc::new(state.clone()), state))
     }
