@@ -4,11 +4,12 @@ This document specifies the system architecture, wire contracts, security bounda
 
 ## 1. System Overview & Goals
 
-Kopuzer provides three capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
+Kopuzer provides four capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
 
 1. **End-to-End Encrypted State Sync (`SyncService`):** Lossless synchronization of listening logs, favorites, playlists, playlist folders, settings, and queue handoff snapshots across desktop and mobile devices, even when devices are never online simultaneously.
 2. **Anywhere Remote Control (`RemoteControlService`):** Encrypted bidirectional command relay between a user's online Kopuz daemons over any network (Wi-Fi or cellular) without NAT traversal or port forwarding.
 3. **Listen-Together Jam Rooms (`JamService`):** Real-time shared listening rooms with server-authoritative playback clocks and portable cross-backend track descriptors.
+4. **Self-Host Music Library (`LibraryService`):** Optional scanning and streaming of a local music folder for NAS and home-server deployments, sharing the same accounts, devices, and sync state as the rest of Kopuzer.
 
 ### Design Principles
 
@@ -27,7 +28,7 @@ flowchart LR
     Ingress --> Pod1["kopuzer Pod 1"]
     Ingress --> Pod2["kopuzer Pod N"]
 
-    Pod1 --> PG[("PostgreSQL 17\nUsers, Identities, Passkeys,\nSync Ops, Snapshots, Jam Rooms")]
+    Pod1 --> PG[("PostgreSQL 17\nUsers, Identities, Passkeys,\nSync Ops, Snapshots, Jam Rooms, Library Tracks")]
     Pod2 --> PG
 
     Pod1 --> Redis[("Redis 7\nIP Rate Limits, Challenges,\nPresence TTLs, Pub/Sub Fanout")]
@@ -45,7 +46,7 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `LibraryService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
 | `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
@@ -59,6 +60,7 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `SyncService` | `PushOps`, `PullOps`, `PutSnapshot`, `GetSnapshot`, `WatchOps` | Server stream (`WatchOps`) | Bearer JWT |
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
 | `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
+| `LibraryService` | `ListTracks`, `GetTrack`, `StreamTrack`, `Rescan`, `GetStats` | Server stream (`StreamTrack`) | Bearer JWT |
 
 ## 4. Authentication & Security Architecture
 
@@ -177,9 +179,47 @@ The portable profile (sources without credentials, themes, layout, playback and 
 
 Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `album`, `duration_ms`, and optional `source_hints` (e.g. `ytmusic`, `spotify`). Each participant's Kopuz daemon resolves tracks against its own active source (Jellyfin, Navidrome, YouTube Music, Spotify, or local files).
 
-## 8. Data Model & Redis Keyspace
+## 8. Self-Host Music Library (`LibraryService`)
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql`)
+Self-host mode turns a Kopuzer instance into a small personal music server for people running it on a NAS or home server: point it at a folder, and every authenticated Kopuz device can browse and stream it from anywhere. Accounts, devices, tokens, remote control, and E2EE sync are shared with the rest of the instance.
+
+### Configuration
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `SELF_HOST_MUSIC_DIR` | unset | Folder to scan and serve. Empty or unset disables self-host mode; every `LibraryService` RPC then returns `FAILED_PRECONDITION`. The folder must exist and be a directory at startup. |
+| `SELF_HOST_SCAN_ON_STARTUP` | `true` | Spawn a background scan after migrations. The scan runs after the server is wired and never blocks startup. |
+| `SELF_HOST_RESCAN_INTERVAL_SECS` | `0` | `0` disables periodic rescans. Positive values below `60` are raised to `60` seconds; the periodic task runs after the initial delay. |
+
+### Scanning and Metadata
+
+- The folder is walked recursively, skipping entries whose names start with `.` and skipping symlinks entirely (files and directories) so links cannot create cycles or escape the root.
+- Indexed extensions: `flac`, `mp3`, `m4a`, `mp4`, `ogg`, `opus`, `wav`, `aac`, `aiff`, `wma`. Content types are inferred from the extension (`audio/flac`, `audio/mpeg`, `audio/mp4`, `audio/ogg`, `audio/opus`, `audio/wav`, `audio/aac`, `audio/aiff`, `audio/x-ms-wma`).
+- Tags and duration are read with `lofty` on a blocking worker. Missing tags fall back to the filename stem for title, parent directories (`Artist/Album/track.ext`) for artist and album, and explicit defaults to `false`. Unparseable/dummy files are still indexed with fallback metadata and duration `0`.
+- Scans are serialized by an in-process Tokio mutex. Each scan replaces the index in one PostgreSQL transaction: new rows are inserted, changed rows are updated in place, unchanged rows only refresh `scanned_at`/`available`, and rows whose files disappeared are deleted. The track `id` is preserved across rescans as long as `relative_path` is unchanged.
+
+### API Behavior and Streams
+
+- `ListTracks` supports `query` (case-insensitive substring match on title, artist, album, and relative path with literal `%`/`_`/`\`), default `limit` 100 (max 500), and an opaque base64url `page_token`. Invalid tokens return `INVALID_ARGUMENT`.
+- `GetTrack` returns the stored metadata for a track id; unknown, unavailable, or malformed ids fail (`NOT_FOUND` / `INVALID_ARGUMENT`).
+- `StreamTrack` opens the canonicalized file under the root, verifies the canonical path is still inside the root, and streams 64 KiB `LibraryChunk` frames carrying `content_type`, chunk byte `offset`, and `total_size`. `length = 0` reads to end of file; `offset > total_size` returns `OUT_OF_RANGE`; `offset == total_size` returns an empty stream. Files removed after scanning return `NOT_FOUND`. Reads seek and run on Tokio's async file I/O so streaming does not block async workers.
+- `Rescan` returns `{ added, updated, removed, total }`.
+- `GetStats` returns available track count, total bytes, canonical root path, and the last scan timestamp in Unix milliseconds (`0` if never scanned).
+
+### Storage
+
+`library_tracks` (migration `20261218000003_self_host_library.sql`) stores `id UUID PRIMARY KEY`, unique `relative_path`, metadata fields, `size_bytes`, `content_type`, `mtime_unix_ms`, `available`, `scanned_at`, and `updated_at`, with indexes on `(available, title)` and `(available, artist)` for listing.
+
+### Security Notes
+
+- Every `LibraryService` RPC requires a Bearer JWT verified with `AppState::authenticate`.
+- The library is instance-wide: all authenticated users share the same tracks. There is no admin role, so `Rescan` and `GetStats` are available to any authenticated user.
+- Stored relative paths are validated to contain only normal components; before streaming, the path is joined to the canonical root, canonicalized, and checked with `starts_with(canonical_root)`, which blocks `..` traversal and symlinks that point outside the root.
+- Mount the music folder read-only in containers (`:ro`); Kopuzer only reads it. Self-host mode is per replica or shared volume, unlike the database-backed sync state.
+
+## 9. Data Model & Redis Keyspace
+
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000003_self_host_library.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -191,6 +231,7 @@ Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `
 | `sync_ops` | `server_seq BIGSERIAL` | Unique `(user_id, device_id, client_seq)`, index `(user_id, server_seq)` | Append-only E2EE op-log |
 | `sync_snapshots` | `(user_id, kind)` | Upsert per kind | Latest E2EE checkpoint / queue handoff blob |
 | `jam_rooms` | `id UUID` | Unique `invite_code` | Persistent Jam room metadata and JSONB playback/queue state |
+| `library_tracks` | `id UUID` | Unique `relative_path`, indexes `(available, title)` and `(available, artist)` | Self-host music index (metadata, path, size, mtime, availability, scan timestamps) |
 
 ### Redis Keyspace & Pub/Sub Channels
 
@@ -206,7 +247,7 @@ Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
 
-## 9. Observability & Telemetry (Default OFF)
+## 10. Observability & Telemetry (Default OFF)
 
 Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METRICS_ENABLED` (default mirrors `OTEL_ENABLED`):
 
@@ -220,9 +261,9 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 
-## 10. Deployment & Operations
+## 11. Deployment & Operations
 
 - **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`.
-- **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources).
-- **Kubernetes Helm Chart (`charts/kopuzer`):** Non-root `readOnlyRootFilesystem` pods, separate gRPC (`appProtocol: grpc`) and HTTP Ingress support, `existingSecret` support for Vault/ExternalSecrets, `/healthz` + `/readyz` probes, optional HPA, and optional Prometheus Operator `ServiceMonitor`.
+- **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources). Self-host mode is documented with a commented read-only music volume example and `SELF_HOST_*` environment variables.
+- **Kubernetes Helm Chart (`charts/kopuzer`):** Non-root `readOnlyRootFilesystem` pods, separate gRPC (`appProtocol: grpc`) and HTTP Ingress support, `existingSecret` support for Vault/ExternalSecrets, `/healthz` + `/readyz` probes, optional HPA, optional Prometheus Operator `ServiceMonitor`, and `config.selfHost` values rendered into the ConfigMap.
 - **Graceful shutdown:** Handles `SIGINT` and `SIGTERM`, draining both Tonic gRPC and Axum HTTP servers and flushing any active OpenTelemetry span batch before process exit.

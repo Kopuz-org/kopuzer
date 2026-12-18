@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, QueryBuilder};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -131,6 +131,72 @@ pub struct JamRoomRow {
     pub policy: i16,
     pub state_json: serde_json::Value,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct LibraryTrackRow {
+    pub id: Uuid,
+    pub relative_path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track_number: i32,
+    pub duration_ms: i64,
+    pub size_bytes: i64,
+    pub content_type: String,
+    pub explicit: bool,
+    pub mtime_unix_ms: i64,
+    pub available: bool,
+    pub scanned_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScannedLibraryTrack {
+    pub relative_path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track_number: i32,
+    pub duration_ms: i64,
+    pub size_bytes: i64,
+    pub content_type: String,
+    pub explicit: bool,
+    pub mtime_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryScanSummary {
+    pub added: u32,
+    pub updated: u32,
+    pub removed: u32,
+    pub total: u32,
+}
+
+#[derive(Debug, Clone, Default, FromRow)]
+pub struct LibraryStatsRow {
+    pub track_count: i64,
+    pub total_bytes: i64,
+    pub last_scanned_at: Option<DateTime<Utc>>,
+}
+
+const LIBRARY_COLUMNS: &str = "id, relative_path, title, artist, album, track_number, duration_ms, size_bytes, content_type, explicit, mtime_unix_ms, available, scanned_at, updated_at";
+const LIBRARY_SCAN_BATCH: usize = 500;
+
+pub(crate) fn escape_like_pattern(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len() + 2);
+    escaped.push('%');
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('%');
+    escaped
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -858,6 +924,211 @@ impl Database {
         sqlx::query("UPDATE jam_rooms SET state_json = $2, updated_at = NOW() WHERE id = $1")
             .bind(room_id)
             .bind(state_json)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Replace the indexed library with one completed scan result inside a
+    /// single transaction. Existing rows keep their `id` as long as their
+    /// `relative_path` is unchanged. Rows whose files disappeared are deleted.
+    pub async fn apply_library_scan(
+        &self,
+        tracks: &[ScannedLibraryTrack],
+    ) -> Result<LibraryScanSummary, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let select_existing = format!("SELECT {LIBRARY_COLUMNS} FROM library_tracks FOR UPDATE");
+        let existing_rows = sqlx::query_as::<_, LibraryTrackRow>(&select_existing)
+            .fetch_all(&mut *tx)
+            .await?;
+        let existing: std::collections::HashMap<String, LibraryTrackRow> = existing_rows
+            .into_iter()
+            .map(|row| (row.relative_path.clone(), row))
+            .collect();
+
+        let now = Utc::now();
+        let mut seen = std::collections::HashSet::with_capacity(tracks.len());
+        let mut inserts: Vec<(Uuid, &ScannedLibraryTrack)> = Vec::new();
+        let mut updates: Vec<&ScannedLibraryTrack> = Vec::new();
+        let mut unchanged: Vec<String> = Vec::new();
+
+        for track in tracks {
+            if !seen.insert(track.relative_path.clone()) {
+                continue;
+            }
+            match existing.get(&track.relative_path) {
+                None => inserts.push((Uuid::new_v4(), track)),
+                Some(row) => {
+                    let changed = row.title != track.title
+                        || row.artist != track.artist
+                        || row.album != track.album
+                        || row.track_number != track.track_number
+                        || row.duration_ms != track.duration_ms
+                        || row.size_bytes != track.size_bytes
+                        || row.content_type != track.content_type
+                        || row.explicit != track.explicit
+                        || row.mtime_unix_ms != track.mtime_unix_ms
+                        || !row.available;
+                    if changed {
+                        updates.push(track);
+                    } else {
+                        unchanged.push(track.relative_path.clone());
+                    }
+                }
+            }
+        }
+
+        let mut removed_paths: Vec<String> = existing
+            .keys()
+            .filter(|path| !seen.contains(*path))
+            .cloned()
+            .collect();
+        removed_paths.sort();
+        if !removed_paths.is_empty() {
+            sqlx::query("DELETE FROM library_tracks WHERE relative_path = ANY($1)")
+                .bind(&removed_paths)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        for chunk in inserts.chunks(LIBRARY_SCAN_BATCH) {
+            let mut builder = QueryBuilder::new(
+                "INSERT INTO library_tracks (id, relative_path, title, artist, album, track_number, duration_ms, size_bytes, content_type, explicit, mtime_unix_ms, available, scanned_at, updated_at) ",
+            );
+            builder.push_values(chunk, |mut row, (id, track)| {
+                row.push_bind(*id)
+                    .push_bind(&track.relative_path)
+                    .push_bind(&track.title)
+                    .push_bind(&track.artist)
+                    .push_bind(&track.album)
+                    .push_bind(track.track_number)
+                    .push_bind(track.duration_ms)
+                    .push_bind(track.size_bytes)
+                    .push_bind(&track.content_type)
+                    .push_bind(track.explicit)
+                    .push_bind(track.mtime_unix_ms)
+                    .push_bind(true)
+                    .push_bind(now)
+                    .push_bind(now);
+            });
+            builder.build().execute(&mut *tx).await?;
+        }
+
+        for chunk in updates.chunks(LIBRARY_SCAN_BATCH) {
+            let mut builder = QueryBuilder::new(
+                "INSERT INTO library_tracks (id, relative_path, title, artist, album, track_number, duration_ms, size_bytes, content_type, explicit, mtime_unix_ms, available, scanned_at, updated_at) ",
+            );
+            builder.push_values(chunk, |mut row, track| {
+                let id = existing
+                    .get(&track.relative_path)
+                    .map(|row| row.id)
+                    .unwrap_or_else(Uuid::new_v4);
+                row.push_bind(id)
+                    .push_bind(&track.relative_path)
+                    .push_bind(&track.title)
+                    .push_bind(&track.artist)
+                    .push_bind(&track.album)
+                    .push_bind(track.track_number)
+                    .push_bind(track.duration_ms)
+                    .push_bind(track.size_bytes)
+                    .push_bind(&track.content_type)
+                    .push_bind(track.explicit)
+                    .push_bind(track.mtime_unix_ms)
+                    .push_bind(true)
+                    .push_bind(now)
+                    .push_bind(now);
+            });
+            builder.push(
+                " ON CONFLICT (relative_path) DO UPDATE SET title = EXCLUDED.title, artist = EXCLUDED.artist, album = EXCLUDED.album, track_number = EXCLUDED.track_number, duration_ms = EXCLUDED.duration_ms, size_bytes = EXCLUDED.size_bytes, content_type = EXCLUDED.content_type, explicit = EXCLUDED.explicit, mtime_unix_ms = EXCLUDED.mtime_unix_ms, available = TRUE, scanned_at = EXCLUDED.scanned_at, updated_at = EXCLUDED.updated_at",
+            );
+            builder.build().execute(&mut *tx).await?;
+        }
+
+        for chunk in unchanged.chunks(LIBRARY_SCAN_BATCH) {
+            sqlx::query(
+                "UPDATE library_tracks SET scanned_at = NOW(), available = TRUE WHERE relative_path = ANY($1)",
+            )
+            .bind(chunk)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(LibraryScanSummary {
+            added: inserts.len() as u32,
+            updated: updates.len() as u32,
+            removed: removed_paths.len() as u32,
+            total: seen.len() as u32,
+        })
+    }
+
+    pub async fn list_library_tracks(
+        &self,
+        limit: i64,
+        offset: i64,
+        query: Option<&str>,
+    ) -> Result<(Vec<LibraryTrackRow>, bool), DbError> {
+        let fetch_limit = limit.clamp(1, 500) + 1;
+        let mut rows = if let Some(needle) = query
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(escape_like_pattern)
+        {
+            let sql = format!(
+                "SELECT {LIBRARY_COLUMNS} FROM library_tracks \
+                 WHERE available = TRUE AND (title ILIKE $1 ESCAPE '\\' OR artist ILIKE $1 ESCAPE '\\' OR album ILIKE $1 ESCAPE '\\' OR relative_path ILIKE $1 ESCAPE '\\') \
+                 ORDER BY LOWER(title) ASC, LOWER(artist) ASC, relative_path ASC, id ASC \
+                 LIMIT $2 OFFSET $3"
+            );
+            sqlx::query_as::<_, LibraryTrackRow>(&sql)
+                .bind(&needle)
+                .bind(fetch_limit)
+                .bind(offset.max(0))
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            let sql = format!(
+                "SELECT {LIBRARY_COLUMNS} FROM library_tracks \
+                 WHERE available = TRUE \
+                 ORDER BY LOWER(title) ASC, LOWER(artist) ASC, relative_path ASC, id ASC \
+                 LIMIT $1 OFFSET $2"
+            );
+            sqlx::query_as::<_, LibraryTrackRow>(&sql)
+                .bind(fetch_limit)
+                .bind(offset.max(0))
+                .fetch_all(&self.pool)
+                .await?
+        };
+
+        let has_more = rows.len() as i64 == fetch_limit;
+        if has_more {
+            rows.pop();
+        }
+        Ok((rows, has_more))
+    }
+
+    pub async fn get_library_track(&self, id: Uuid) -> Result<Option<LibraryTrackRow>, DbError> {
+        let sql = format!("SELECT {LIBRARY_COLUMNS} FROM library_tracks WHERE id = $1");
+        let row = sqlx::query_as::<_, LibraryTrackRow>(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
+    pub async fn library_stats(&self) -> Result<LibraryStatsRow, DbError> {
+        let row = sqlx::query_as::<_, LibraryStatsRow>(
+            "SELECT COUNT(*)::BIGINT AS track_count, COALESCE(SUM(size_bytes), 0)::BIGINT AS total_bytes, MAX(scanned_at) AS last_scanned_at \
+             FROM library_tracks WHERE available = TRUE",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn clear_library_tracks(&self) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM library_tracks")
             .execute(&self.pool)
             .await?;
         Ok(())

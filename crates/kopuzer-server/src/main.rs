@@ -1,9 +1,11 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use kopuzer_proto::FILE_DESCRIPTOR_SET;
 use kopuzer_proto::v1::auth_service_server::AuthServiceServer;
 use kopuzer_proto::v1::jam_service_server::JamServiceServer;
+use kopuzer_proto::v1::library_service_server::LibraryServiceServer;
 use kopuzer_proto::v1::remote_control_service_server::RemoteControlServiceServer;
 use kopuzer_proto::v1::sync_service_server::SyncServiceServer;
 use tonic::transport::Server;
@@ -15,9 +17,11 @@ use kopuzer_server::db::Database;
 use kopuzer_server::grpc::AppState;
 use kopuzer_server::grpc::auth::AuthGrpc;
 use kopuzer_server::grpc::jam::JamGrpc;
+use kopuzer_server::grpc::library::LibraryGrpc;
 use kopuzer_server::grpc::remote::RemoteGrpc;
 use kopuzer_server::grpc::sync::SyncGrpc;
 use kopuzer_server::redis_store::RedisStore;
+use kopuzer_server::self_host::SelfHostLibrary;
 use kopuzer_server::telemetry::Metrics;
 
 #[tokio::main]
@@ -30,6 +34,7 @@ async fn main() -> Result<()> {
         http = %config.http_addr,
         otel_enabled = config.telemetry.otel_enabled,
         passkeys_enabled = config.passkey.enabled,
+        self_host_enabled = config.self_host.enabled(),
         rate_limit_attempts = config.rate_limit.max_login_attempts,
         rate_limit_cooldown_secs = config.rate_limit.cooldown_secs,
         "starting kopuzer"
@@ -43,6 +48,7 @@ async fn main() -> Result<()> {
     let oauth = OAuthVerifier::new(config.oauth.clone())?;
     let passkeys = PasskeyService::new(&config.passkey)?;
     let metrics = Arc::new(Metrics::new()?);
+    let library = Arc::new(SelfHostLibrary::from_config(&config.self_host)?);
 
     let state = AppState {
         config: Arc::clone(&config),
@@ -51,7 +57,55 @@ async fn main() -> Result<()> {
         oauth,
         passkeys,
         metrics,
+        library,
     };
+
+    if state.library.is_configured() {
+        if config.self_host.scan_on_startup {
+            let db = state.db.clone();
+            let library = Arc::clone(&state.library);
+            tokio::spawn(async move {
+                match library.rescan(&db).await {
+                    Ok(summary) => tracing::info!(
+                        added = summary.added,
+                        updated = summary.updated,
+                        removed = summary.removed,
+                        total = summary.total,
+                        "initial self-host library scan completed"
+                    ),
+                    Err(error) => {
+                        tracing::error!(%error, "initial self-host library scan failed");
+                    }
+                }
+            });
+        }
+        let interval_secs = config.self_host.rescan_interval_secs;
+        if interval_secs > 0 {
+            let db = state.db.clone();
+            let library = Arc::clone(&state.library);
+            tokio::spawn(async move {
+                let period = Duration::from_secs(interval_secs);
+                let mut interval =
+                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    interval.tick().await;
+                    match library.rescan(&db).await {
+                        Ok(summary) => tracing::info!(
+                            added = summary.added,
+                            updated = summary.updated,
+                            removed = summary.removed,
+                            total = summary.total,
+                            "periodic self-host library scan completed"
+                        ),
+                        Err(error) => {
+                            tracing::error!(%error, "periodic self-host library scan failed");
+                        }
+                    }
+                }
+            });
+        }
+    }
 
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
@@ -65,6 +119,9 @@ async fn main() -> Result<()> {
         .await;
     health_reporter
         .set_serving::<JamServiceServer<JamGrpc>>()
+        .await;
+    health_reporter
+        .set_serving::<LibraryServiceServer<LibraryGrpc>>()
         .await;
 
     let reflection = tonic_reflection::server::Builder::configure()
@@ -82,6 +139,7 @@ async fn main() -> Result<()> {
             state.clone(),
         )))
         .add_service(JamServiceServer::new(JamGrpc::new(state.clone())))
+        .add_service(LibraryServiceServer::new(LibraryGrpc::new(state.clone())))
         .serve_with_shutdown(config.grpc_addr, shutdown_signal());
 
     let http_router = kopuzer_server::http::router(state);

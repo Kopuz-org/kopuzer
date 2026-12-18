@@ -11,8 +11,12 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam)
+      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Library)
       - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks)
+    # Self-host music library (optional): mount a read-only music folder and set
+    # SELF_HOST_MUSIC_DIR to the mount path inside the container (for example /music).
+    # volumes:
+    #   - /path/to/your/music:/music:ro
     environment:
       KOPUZER_GRPC_ADDR: 0.0.0.0:50051
       KOPUZER_HTTP_ADDR: 0.0.0.0:8080
@@ -38,6 +42,10 @@ services:
       WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-localhost}
       WEBAUTHN_RP_ORIGIN: ${WEBAUTHN_RP_ORIGIN:-http://localhost:8080}
       WEBAUTHN_RP_NAME: ${WEBAUTHN_RP_NAME:-Kopuz}
+      # Optional self-host music library
+      SELF_HOST_MUSIC_DIR: ${SELF_HOST_MUSIC_DIR:-}
+      SELF_HOST_SCAN_ON_STARTUP: ${SELF_HOST_SCAN_ON_STARTUP:-true}
+      SELF_HOST_RESCAN_INTERVAL_SECS: ${SELF_HOST_RESCAN_INTERVAL_SECS:-0}
       # Telemetry (default OFF; enable with OTEL_ENABLED=true and `--profile telemetry`)
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}

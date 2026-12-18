@@ -58,3 +58,4 @@ opentelemetry_sdk = { version = "0.28", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.28", features = ["grpc-tonic"] }
 prometheus = "0.13"
 url = "2.5"
+lofty = { version = "0.24", default-features = false }

@@ -1,7 +1,12 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+
+/// Smallest periodic rescan interval accepted when one is configured. Larger
+/// values are used as given; `0` disables the periodic task.
+pub const MIN_SELF_HOST_RESCAN_INTERVAL_SECS: u64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -15,6 +20,42 @@ pub struct Config {
     pub oauth: OAuthConfig,
     pub passkey: PasskeyConfig,
     pub telemetry: TelemetryConfig,
+    pub self_host: SelfHostConfig,
+}
+
+/// Optional self-host music library settings. When `music_dir` is unset or
+/// empty, `LibraryService` RPCs fail with `FAILED_PRECONDITION`.
+#[derive(Debug, Clone, Default)]
+pub struct SelfHostConfig {
+    pub music_dir: Option<PathBuf>,
+    pub scan_on_startup: bool,
+    pub rescan_interval_secs: u64,
+}
+
+impl SelfHostConfig {
+    pub fn from_env() -> Self {
+        let music_dir = opt_env("SELF_HOST_MUSIC_DIR").map(PathBuf::from);
+        Self {
+            music_dir,
+            scan_on_startup: bool_env("SELF_HOST_SCAN_ON_STARTUP", true),
+            rescan_interval_secs: normalize_self_host_rescan_interval(u64_env(
+                "SELF_HOST_RESCAN_INTERVAL_SECS",
+                0,
+            )),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.music_dir.is_some()
+    }
+}
+
+pub(crate) fn normalize_self_host_rescan_interval(raw: u64) -> u64 {
+    if raw == 0 {
+        0
+    } else {
+        raw.max(MIN_SELF_HOST_RESCAN_INTERVAL_SECS)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +197,7 @@ impl Config {
                 prometheus_metrics_enabled: bool_env("PROMETHEUS_METRICS_ENABLED", otel_enabled),
                 json_logs: bool_env("LOG_JSON", false),
             },
+            self_host: SelfHostConfig::from_env(),
         })
     }
 }
