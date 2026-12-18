@@ -13,7 +13,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use crate::db::{Database, NewSyncOp, NewSyncSnapshot, SyncOpRow, SyncSnapshotRow};
+use crate::db::{Database, DbError, NewSyncOp, NewSyncSnapshot, SyncOpRow, SyncSnapshotRow};
 use crate::grpc::AppState;
 use crate::redis_store::sync_channel;
 
@@ -253,17 +253,20 @@ impl SyncService for SyncGrpc {
         let row = self
             .state
             .db
-            .put_snapshot(&NewSyncSnapshot {
-                user_id: auth.user_id,
-                device_id: &device_id,
-                kind: req.kind.trim(),
-                through_server_seq: req.through_server_seq as i64,
-                ciphertext: &req.ciphertext,
-                nonce: &req.nonce,
-                key_version: req.key_version as i32,
-            })
+            .put_snapshot_conditional(
+                &NewSyncSnapshot {
+                    user_id: auth.user_id,
+                    device_id: &device_id,
+                    kind: req.kind.trim(),
+                    through_server_seq: req.through_server_seq as i64,
+                    ciphertext: &req.ciphertext,
+                    nonce: &req.nonce,
+                    key_version: req.key_version as i32,
+                },
+                req.expected_updated_at_unix_ms,
+            )
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(put_snapshot_error)?;
         Ok(Response::new(snapshot_meta(&row)))
     }
 
@@ -317,6 +320,15 @@ fn snapshot_meta(row: &SyncSnapshotRow) -> SnapshotMeta {
         through_server_seq: row.through_server_seq as u64,
         key_version: row.key_version as u32,
         updated_at_unix_ms: row.updated_at.timestamp_millis(),
+    }
+}
+
+fn put_snapshot_error(error: DbError) -> Status {
+    match error {
+        DbError::SnapshotConflict => Status::aborted(
+            "snapshot does not match expected_updated_at_unix_ms; pull, merge and retry",
+        ),
+        other => Status::internal(other.to_string()),
     }
 }
 
@@ -472,5 +484,17 @@ mod validation_tests {
         assert!(check_ops(&[op("listens", MAX_OP_CIPHERTEXT + 1)]).is_err());
         assert!(check_ops(&[op(" ", 1)]).is_err());
         assert!(check_ops(&vec![op("favorites", 1); MAX_PUSH_OPS + 1]).is_err());
+    }
+
+    #[test]
+    fn snapshot_conflicts_map_to_aborted() {
+        assert_eq!(
+            put_snapshot_error(DbError::SnapshotConflict).code(),
+            tonic::Code::Aborted
+        );
+        assert_eq!(
+            put_snapshot_error(DbError::NotFound).code(),
+            tonic::Code::Internal
+        );
     }
 }

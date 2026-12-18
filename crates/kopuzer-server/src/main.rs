@@ -6,6 +6,7 @@ use kopuzer_proto::v1::auth_service_server::AuthServiceServer;
 use kopuzer_proto::v1::backup_service_server::BackupServiceServer;
 use kopuzer_proto::v1::jam_service_server::JamServiceServer;
 use kopuzer_proto::v1::remote_control_service_server::RemoteControlServiceServer;
+use kopuzer_proto::v1::scrobble_service_server::ScrobbleServiceServer;
 use kopuzer_proto::v1::sync_service_server::SyncServiceServer;
 use tonic::transport::Server;
 
@@ -18,8 +19,10 @@ use kopuzer_server::grpc::auth::AuthGrpc;
 use kopuzer_server::grpc::backup::BackupGrpc;
 use kopuzer_server::grpc::jam::JamGrpc;
 use kopuzer_server::grpc::remote::RemoteGrpc;
+use kopuzer_server::grpc::scrobble::ScrobbleGrpc;
 use kopuzer_server::grpc::sync::SyncGrpc;
 use kopuzer_server::redis_store::RedisStore;
+use kopuzer_server::scrobble::ScrobbleRelay;
 use kopuzer_server::telemetry::Metrics;
 
 #[tokio::main]
@@ -48,12 +51,39 @@ async fn main() -> Result<()> {
 
     let state = AppState {
         config: Arc::clone(&config),
-        db,
+        db: db.clone(),
         redis,
         oauth,
         passkeys,
         metrics,
     };
+
+    if config.scrobble.enabled {
+        let relay = ScrobbleRelay::new(db.clone(), Arc::new(config.scrobble.clone()))?;
+        let interval = std::time::Duration::from_secs(config.scrobble.worker_interval_secs.max(1));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                match relay.process_due_once().await {
+                    Ok(counts) if counts.claimed > 0 => {
+                        tracing::debug!(
+                            claimed = counts.claimed,
+                            sent = counts.sent,
+                            retried = counts.retried,
+                            failed = counts.failed,
+                            "scrobble relay batch processed"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "scrobble relay batch failed");
+                    }
+                }
+            }
+        });
+    }
 
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
@@ -70,6 +100,9 @@ async fn main() -> Result<()> {
         .await;
     health_reporter
         .set_serving::<BackupServiceServer<BackupGrpc>>()
+        .await;
+    health_reporter
+        .set_serving::<ScrobbleServiceServer<ScrobbleGrpc>>()
         .await;
 
     let reflection = tonic_reflection::server::Builder::configure()
@@ -93,6 +126,7 @@ async fn main() -> Result<()> {
             BackupServiceServer::new(BackupGrpc::new(state.clone()))
                 .max_decoding_message_size(config.backup.max_bytes.saturating_add(64 * 1024)),
         )
+        .add_service(ScrobbleServiceServer::new(ScrobbleGrpc::new(state.clone())))
         .serve_with_shutdown(config.grpc_addr, shutdown_signal());
 
     let http_router = kopuzer_server::http::router(state);
