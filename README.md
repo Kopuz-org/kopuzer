@@ -1,6 +1,6 @@
 # Kopuzer
 
-Central Protobuf + gRPC hub for [Kopuz](https://github.com/Kopuz-org/kopuz): end-to-end encrypted cross-device sync, anywhere remote control (phone <-> desktop), and Listen-Together Jam rooms.
+Central Protobuf + gRPC hub for [Kopuz](https://github.com/Kopuz-org/kopuz): end-to-end encrypted cross-device sync, anywhere remote control (phone <-> desktop), Listen-Together Jam rooms, and an opt-in Last.fm / ListenBrainz scrobble relay.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural specification (wire contracts, auth & OAuth email-linking invariants, Redis rate limiter, E2EE sync model, Jam clock sync, schema, and telemetry).
 
@@ -20,6 +20,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural spec
 - **E2EE Op-Log Sync (`SyncService`):** Append-only encrypted deltas deduplicated by `(device_id, client_seq)`, live `WatchOps` stream via Redis Pub/Sub, and encrypted snapshots for compaction or queue handoff.
 - **Anywhere Remote Control (`RemoteControlService`):** Bidirectional device tunnels + Redis Pub/Sub relay so devices can control each other across any network with E2EE payloads.
 - **Listen-Together Jam Rooms (`JamService`):** Short invite codes, server-authoritative clock sync (`JamClockPing`/`JamClockPong`), portable cross-backend track descriptors, and collaborative or host-controlled playback policies.
+- **Opt-in Scrobble Relay (`ScrobbleService`):** Per-user opt-in queue that forwards plaintext listens to Last.fm and ListenBrainz from the hub with deduplication, masked credential storage, exponential retry backoff, and owner-only queue inspection and retry.
 - **Observability (Default OFF):** OpenTelemetry OTLP trace exporter (`OTEL_ENABLED=false` by default) and Prometheus `/metrics` endpoint ready for Grafana, Tempo, and Prometheus.
 
 ## Quick Start (Docker Compose)

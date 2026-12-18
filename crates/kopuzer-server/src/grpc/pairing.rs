@@ -399,7 +399,7 @@ mod tests {
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
         Config, JwtConfig, OAuthConfig, PairingConfig, PasskeyConfig, RateLimitConfig,
-        TelemetryConfig,
+        ScrobbleConfig, TelemetryConfig,
     };
     use crate::db::Database;
     use crate::grpc::AppState;
@@ -448,6 +448,7 @@ mod tests {
                 prometheus_metrics_enabled: false,
                 json_logs: false,
             },
+            scrobble: ScrobbleConfig::default(),
         };
         let oauth = OAuthVerifier::new(config.oauth.clone()).expect("oauth verifier");
         let passkeys = PasskeyService::new(&config.passkey).expect("passkey service");
