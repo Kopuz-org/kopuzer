@@ -1,8 +1,9 @@
-//! Tonic gRPC service implementations for Auth, E2EE Sync, Remote Control, Jam, and Social.
+//! Tonic gRPC service implementations for Auth, E2EE Sync, Remote Control, Jam, Social, and Scrobble.
 
 pub mod auth;
 pub mod jam;
 pub mod remote;
+pub mod scrobble;
 pub mod social;
 pub mod sync;
 
