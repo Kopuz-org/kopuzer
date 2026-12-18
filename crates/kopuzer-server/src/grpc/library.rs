@@ -412,8 +412,8 @@ mod tests {
     use crate::auth::oauth::OAuthVerifier;
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
-        Config, JwtConfig, OAuthConfig, PasskeyConfig, RateLimitConfig, ScrobbleConfig,
-        SelfHostConfig, TelemetryConfig,
+        BackupConfig, Config, JwtConfig, OAuthConfig, PairingConfig, PasskeyConfig,
+        RateLimitConfig, ScrobbleConfig, SelfHostConfig, TelemetryConfig,
     };
     use crate::db::tests::test_db;
     use crate::db::{Database, ScannedLibraryTrack};
@@ -515,6 +515,14 @@ mod tests {
                 music_dir: library.root().map(Path::to_path_buf),
                 scan_on_startup: false,
                 rescan_interval_secs: 0,
+            },
+            pairing: PairingConfig {
+                ttl: Duration::from_secs(120),
+            },
+            backup: BackupConfig {
+                max_bytes: 64 * 1024 * 1024,
+                max_per_device: 5,
+                max_per_user: 20,
             },
             scrobble: ScrobbleConfig::default(),
         });

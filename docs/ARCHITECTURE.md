@@ -47,7 +47,7 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `LibraryService`, `ScrobbleService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LibraryService`, `PairingService`, `ScrobbleService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
 | `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
@@ -59,9 +59,12 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `AuthService` | `RegisterWithPassword`, `LoginWithPassword`, `BeginOauth`, `CompleteOauth`, `BeginPasskeyLogin`, `FinishPasskeyLogin`, `RefreshToken`, `Logout` | Unary | Public (rate-limited on login) |
 | `AuthService` | `BeginPasskeyRegistration`, `FinishPasskeyRegistration`, `ListPasskeys`, `DeletePasskey`, `GetProfile`, `RegisterDevice`, `ListDevices`, `RevokeDevice` | Unary | Bearer JWT |
 | `SyncService` | `PushOps`, `PullOps`, `PutSnapshot`, `GetSnapshot`, `WatchOps` | Server stream (`WatchOps`) | Bearer JWT |
+| `BackupService` | `UploadBackup`, `ListBackups`, `GetBackup`, `DeleteBackup` | Unary | Bearer JWT |
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
 | `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
 | `LibraryService` | `ListTracks`, `GetTrack`, `StreamTrack`, `Rescan`, `GetStats` | Server stream (`StreamTrack`) | Bearer JWT |
+| `PairingService` | `CreatePairingSession`, `GetPairingSession`, `CompletePairing` | Unary | Bearer JWT (session owner) |
+| `PairingService` | `SubmitNewDevice`, `FetchPairingResult` | Unary | Pairing bearer token or short code |
 | `ScrobbleService` | `GetSettings`, `UpdateSettings`, `SubmitScrobbles`, `ListScrobbleQueue`, `RetryScrobbles` | Unary | Bearer JWT |
 
 ## 4. Authentication & Security Architecture
@@ -124,6 +127,18 @@ Applied to `RegisterWithPassword`, `LoginWithPassword`, `CompleteOauth`, `BeginP
 - **Reset on success:** Any successful login immediately runs `DEL kopuzer:auth:login_fail:{ip}`, clearing the counter for that IP.
 - **Fail-closed:** If Redis is unreachable during a rate-limit check, authentication fails closed with `UNAVAILABLE`.
 
+### 4.6 QR / Short-Code Device Pairing (`PairingService`)
+
+Getting the account key onto a new phone no longer requires copying the long recovery code. A signed-in desktop creates a short-lived pairing session and the new device picks up the encrypted key through the hub:
+
+1. The authenticated desktop calls `CreatePairingSession`. The hub returns `session_id`, an unguessable `pairing_token` (32 random bytes, base64url), an 8-character `pairing_code` from the unambiguous alphabet `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`, and a `qr_payload` of the form `kopuz://pair?session=<session_id>&token=<pairing_token>`. TTL comes from `PAIRING_TTL_SECS` (default `120s`, minimum `30s`). Per-user creation is rate-limited to 30 sessions per 60 seconds.
+2. The unauthenticated new device calls `SubmitNewDevice` with either the token or the short code plus `device_name`, `device_platform`, and its `public_key` bytes. Validation caps field sizes and requires a non-empty public key. Retrying with the same data is idempotent; a different key cannot overwrite an already submitted session. Valid sessions move from `waiting_for_device` to `device_ready`.
+3. The desktop polls `GetPairingSession` (owner only) to observe status, expiry, and the new device's public key, name, and platform.
+4. The desktop encrypts the account key for the new device's public key and calls `CompletePairing` with `ciphertext`, `nonce`, and `key_version`. The hub checks session ownership and `device_ready` status, caps ciphertext at 64 KiB and nonce at 64 bytes, and stores only the opaque sealed bytes. Sessions move to `completed` and cannot be overwritten.
+5. The new device calls `FetchPairingResult` with its bearer token. Polling before completion returns the current status without consuming anything; a `completed` result returns `ciphertext`, `nonce`, `key_version`, `user_id`, and `session_id` once and atomically deletes the session and its token/code lookup keys so the bearer token cannot be replayed.
+
+**Security notes:** The hub never sees the plaintext account key or device private key, only the routing metadata and ciphertext sealed for the new device's public key. Owner RPCs enforce that the JWT `sub` matches the session `user_id`; other users receive `NOT_FOUND`. Non-owner responses omit the new device public key. Session state transitions and single-use result consumption run as Redis Lua scripts so concurrent replicas cannot race. The pairing code is case-insensitive on input but only normalized uppercase alphabet characters are accepted. Expired sessions are reported as `expired` at read time.
+
 ## 5. E2EE Cross-Device State Sync (`SyncService`)
 
 ### Zero-Knowledge Contract
@@ -151,6 +166,15 @@ Kopuz encrypts each op with AES-256-GCM under a key derived from the account key
 The complete versioned JSON schemas, encryption constraints, merge rules, limits, and examples for the `playlists` and `playlist_folders` namespaces are specified in `docs/SYNC_PAYLOADS.md`. Queue handoff uses snapshot kind `queue-handoff-v1` for the latest active queue and `queue-handoff-v1:<device_id>` per device (the full kind must stay within 64 bytes); its payload and restore rules are also specified in `docs/SYNC_PAYLOADS.md`.
 
 The portable profile (sources without credentials, themes, layout, playback and lyrics settings, Marketplace plugins) is one snapshot of kind `gpui-profile-v1`, restored on first contact and overwritten when it changes locally.
+
+### Encrypted Full Backups (`BackupService`)
+
+`BackupService` lets a device upload an opaque E2EE backup of its whole library database and settings and restore it on a new install, using the same account key as sync. The server stores only ciphertext and never decrypts backup payloads.
+
+- `UploadBackup(device_id, label, schema_version, ciphertext, nonce, key_version)`: `device_id` follows the same binding rule as sync writes (empty uses the token device, a different claimed device returns `PERMISSION_DENIED`, and an empty token device accepts the claimed one). Ciphertext must be 1 byte to `BACKUP_MAX_BYTES` (default 64 MiB), the nonce at most 64 bytes, the label at most 128 bytes, and `key_version` at least 1. Retention keeps the newest `BACKUP_MAX_PER_DEVICE` (default 5, minimum 1) backups per `(user_id, device_id)` and deletes older rows in the same transaction as the insert. Because a token without a device may claim any `device_id`, a user may also hold at most `BACKUP_MAX_PER_USER` (default 20) backups in total; an upload that would exceed it after per-device trimming stores nothing and returns `RESOURCE_EXHAUSTED`. The `BackupService` accepts gRPC messages up to `BACKUP_MAX_BYTES` plus 64 KiB.
+- `ListBackups(device_id)`: Returns metadata newest first, optionally filtered to one device.
+- `GetBackup(id)`: Returns `found`, metadata, ciphertext, and nonce, enforcing ownership.
+- `DeleteBackup(id)`: Deletes a backup owned by the caller, returning `NOT_FOUND` otherwise.
 
 ## 6. Anywhere Remote Control (`RemoteControlService`)
 
@@ -250,7 +274,7 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 
 ## 10. Data Model & Redis Keyspace
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000003_self_host_library.sql`, `migrations/20261218000006_scrobble_relay.sql`)
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000001_encrypted_backups.sql`, `migrations/20261218000003_self_host_library.sql`, `migrations/20261218000006_scrobble_relay.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -261,6 +285,7 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `refresh_tokens` | `id UUID` | Unique `token_hash`, index `user_id` | Rotating SHA-256 refresh tokens bound to device |
 | `sync_ops` | `server_seq BIGSERIAL` | Unique `(user_id, device_id, client_seq)`, index `(user_id, server_seq)` | Append-only E2EE op-log |
 | `sync_snapshots` | `(user_id, kind)` | Upsert per kind | Latest E2EE checkpoint / queue handoff blob |
+| `encrypted_backups` | `id UUID` | Indexes `(user_id, device_id, created_at DESC)` and `(user_id, created_at DESC)` | Retention-capped E2EE full library/settings backups per device |
 | `jam_rooms` | `id UUID` | Unique `invite_code` | Persistent Jam room metadata and JSONB playback/queue state |
 | `library_tracks` | `id UUID` | Unique `relative_path`, indexes `(available, title)` and `(available, artist)` | Self-host music index (metadata, path, size, mtime, availability, scan timestamps) |
 | `scrobble_settings` | `user_id UUID` | Defaults all off | Opt-in relay flags, usernames, and server-side Last.fm session key / ListenBrainz token |
@@ -276,6 +301,10 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `kopuzer:passkey:auth:{id}` | JSON String | `300s` | WebAuthn authentication ceremony state |
 | `kopuzer:online:{user_id}:{device_id}` | JSON String | `90s` | Online device presence + E2EE playback summary |
 | `kopuzer:online_set:{user_id}` | Set | `120s` | Active device ID index per user |
+| `kopuzer:pairing:session:{session_id}` | JSON String | `PAIRING_TTL_SECS` | Pairing session status, owner/device routing metadata, sealed key ciphertext |
+| `kopuzer:pairing:token:{token}` | String | `PAIRING_TTL_SECS` | Pairing bearer token to `session_id` lookup |
+| `kopuzer:pairing:code:{code}` | String | `PAIRING_TTL_SECS` | Short pairing code to `session_id` lookup |
+| `kopuzer:pairing:create:{user_id}` | Counter (Lua) | `60s` | Per-user pairing session creation rate limit |
 | `kopuzer:sync:{user_id}` | Pub/Sub | n/a | Live E2EE sync op notifications |
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
@@ -291,6 +320,10 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_auth_failures_total`
   - `kopuzer_rate_limit_blocks_total`
   - `kopuzer_sync_ops_pushed_total`
+  - `kopuzer_pairing_sessions_created_total`
+  - `kopuzer_pairing_sessions_completed_total`
+  - `kopuzer_backups_uploaded_total`
+  - `kopuzer_backups_deleted_total`
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 

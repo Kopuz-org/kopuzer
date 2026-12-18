@@ -18,6 +18,8 @@ pub enum DbError {
     UnverifiedEmailConflict,
     #[error("not found")]
     NotFound,
+    #[error("backup limit of {0} per user reached")]
+    BackupQuotaExceeded(i64),
     #[error("snapshot was modified since the expected version")]
     SnapshotConflict,
     #[error("database error: {0}")]
@@ -122,6 +124,42 @@ pub struct SyncSnapshotRow {
     pub nonce: Vec<u8>,
     pub key_version: i32,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct BackupMetaRow {
+    pub id: Uuid,
+    pub device_id: String,
+    pub label: String,
+    pub schema_version: i32,
+    pub size_bytes: i64,
+    pub key_version: i32,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct BackupRow {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub device_id: String,
+    pub label: String,
+    pub schema_version: i32,
+    pub ciphertext: Vec<u8>,
+    pub nonce: Vec<u8>,
+    pub key_version: i32,
+    pub size_bytes: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewBackup<'a> {
+    pub user_id: Uuid,
+    pub device_id: &'a str,
+    pub label: &'a str,
+    pub schema_version: i32,
+    pub ciphertext: &'a [u8],
+    pub nonce: &'a [u8],
+    pub key_version: i32,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -983,6 +1021,140 @@ impl Database {
         Ok(row)
     }
 
+    /// Store an encrypted backup and trim older backups for the same device so
+    /// only the newest `max_per_device` remain. If the user would then hold
+    /// more than `max_per_user` backups across all devices, nothing is stored
+    /// and `BackupQuotaExceeded` is returned. Runs in one transaction.
+    pub async fn upload_backup(
+        &self,
+        backup: &NewBackup<'_>,
+        max_per_device: i64,
+        max_per_user: i64,
+    ) -> Result<BackupMetaRow, DbError> {
+        let max_per_device = max_per_device.max(1);
+        let max_per_user = max_per_user.max(1);
+        let mut tx = self.pool.begin().await?;
+        // Serialize uploads per user so concurrent uploads cannot both observe
+        // the same row counts and skip trimming or the per-user limit.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('backup:' || $1::text, 0))")
+            .bind(backup.user_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let size_bytes = i64::try_from(backup.ciphertext.len()).unwrap_or(i64::MAX);
+        let row = sqlx::query_as::<_, BackupMetaRow>(
+            r#"
+            INSERT INTO encrypted_backups (id, user_id, device_id, label, schema_version, ciphertext, nonce, key_version, size_bytes)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            RETURNING id, device_id, label, schema_version, size_bytes, key_version, created_at
+            "#,
+        )
+        .bind(Uuid::new_v4())
+        .bind(backup.user_id)
+        .bind(backup.device_id)
+        .bind(backup.label)
+        .bind(backup.schema_version)
+        .bind(backup.ciphertext)
+        .bind(backup.nonce)
+        .bind(backup.key_version)
+        .bind(size_bytes)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            DELETE FROM encrypted_backups
+            WHERE id IN (
+                SELECT id
+                FROM encrypted_backups
+                WHERE user_id = $1 AND device_id = $2
+                ORDER BY created_at DESC, id DESC
+                OFFSET $3
+            )
+            "#,
+        )
+        .bind(backup.user_id)
+        .bind(backup.device_id)
+        .bind(max_per_device)
+        .execute(&mut *tx)
+        .await?;
+
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM encrypted_backups WHERE user_id = $1")
+                .bind(backup.user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if total > max_per_user {
+            tx.rollback().await?;
+            return Err(DbError::BackupQuotaExceeded(max_per_user));
+        }
+
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn list_backups(
+        &self,
+        user_id: Uuid,
+        device_id: Option<&str>,
+    ) -> Result<Vec<BackupMetaRow>, DbError> {
+        let rows = if let Some(device_id) = device_id.filter(|s| !s.trim().is_empty()) {
+            sqlx::query_as::<_, BackupMetaRow>(
+                r#"
+                SELECT id, device_id, label, schema_version, size_bytes, key_version, created_at
+                FROM encrypted_backups
+                WHERE user_id = $1 AND device_id = $2
+                ORDER BY created_at DESC, id DESC
+                "#,
+            )
+            .bind(user_id)
+            .bind(device_id)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query_as::<_, BackupMetaRow>(
+                r#"
+                SELECT id, device_id, label, schema_version, size_bytes, key_version, created_at
+                FROM encrypted_backups
+                WHERE user_id = $1
+                ORDER BY created_at DESC, id DESC
+                "#,
+            )
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows)
+    }
+
+    pub async fn get_backup(
+        &self,
+        user_id: Uuid,
+        backup_id: Uuid,
+    ) -> Result<Option<BackupRow>, DbError> {
+        let row = sqlx::query_as::<_, BackupRow>(
+            r#"
+            SELECT id, user_id, device_id, label, schema_version, ciphertext, nonce, key_version, size_bytes, created_at
+            FROM encrypted_backups
+            WHERE id = $1 AND user_id = $2
+            "#,
+        )
+        .bind(backup_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn delete_backup(&self, user_id: Uuid, backup_id: Uuid) -> Result<bool, DbError> {
+        let result = sqlx::query("DELETE FROM encrypted_backups WHERE id = $1 AND user_id = $2")
+            .bind(backup_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn create_jam_room(
         &self,
         host_user_id: Uuid,
@@ -1529,6 +1701,22 @@ impl Database {
 
 pub fn normalize_email(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
+}
+
+#[cfg(test)]
+impl Database {
+    /// A pool that never opens a connection until a query runs, for tests
+    /// that only exercise Redis-backed services.
+    pub(crate) fn test_lazy() -> Self {
+        let options: sqlx::postgres::PgConnectOptions =
+            "postgres://kopuzer:kopuzer@127.0.0.1:5432/kopuzer"
+                .parse()
+                .expect("valid dummy database URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options);
+        Self { pool }
+    }
 }
 
 #[cfg(test)]

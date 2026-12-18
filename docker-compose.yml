@@ -11,7 +11,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Library, Scrobble)
+      - "50051:50051" # gRPC (Auth, Sync, Backup, RemoteControl, Jam, Library, Pairing, Scrobble)
       - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks)
     # Self-host music library (optional): mount a read-only music folder and set
     # SELF_HOST_MUSIC_DIR to the mount path inside the container (for example /music).
@@ -26,6 +26,11 @@ services:
       JWT_ISSUER: ${JWT_ISSUER:-kopuzer}
       RATE_LIMIT_MAX_LOGIN_ATTEMPTS: ${RATE_LIMIT_MAX_LOGIN_ATTEMPTS:-3}
       RATE_LIMIT_COOLDOWN_SECS: ${RATE_LIMIT_COOLDOWN_SECS:-3600}
+      PAIRING_TTL_SECS: ${PAIRING_TTL_SECS:-120}
+      # Encrypted full backups
+      BACKUP_MAX_BYTES: ${BACKUP_MAX_BYTES:-67108864}
+      BACKUP_MAX_PER_DEVICE: ${BACKUP_MAX_PER_DEVICE:-5}
+      BACKUP_MAX_PER_USER: ${BACKUP_MAX_PER_USER:-20}
       # OAuth providers (optional; omit to disable)
       OAUTH_GOOGLE_CLIENT_ID: ${OAUTH_GOOGLE_CLIENT_ID:-}
       OAUTH_GOOGLE_CLIENT_SECRET: ${OAUTH_GOOGLE_CLIENT_SECRET:-}
