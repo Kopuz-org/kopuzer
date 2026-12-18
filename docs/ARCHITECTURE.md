@@ -215,7 +215,7 @@ Configuration is validated at startup: `s3` requires endpoint, bucket, access ke
 
 - `locker_blobs` is a global table keyed by SHA-256 storing `object_key`, `size_bytes`, and `ref_count`. `locker_tracks.blob_hash` references it.
 - Uploading bytes whose blob already exists reuses the stored object and increments `ref_count` instead of writing a second object. A user may upload the same bytes again under different metadata; that creates another track row sharing the blob.
-- Deleting a track decrements `ref_count`. When it reaches zero the blob row and the stored object are removed.
+- Deleting a track decrements `ref_count`. When it reaches zero the blob row is deleted and the stored object is removed before that transaction commits, while the blob row is still locked. A concurrent upload of the same bytes waits on that row, sees it gone, and writes the object again, so a late delete can never remove an object a newer track depends on. A failed object delete is logged and only leaks storage.
 - Per-user usage is the sum of the sizes of distinct blobs referenced by that user's tracks. The quota check runs inside the upload transaction under a per-user advisory lock (`pg_advisory_xact_lock`), so concurrent uploads cannot exceed the quota. Re-uploading a blob the user already references adds no quota. Exceeding the quota returns `RESOURCE_EXHAUSTED`.
 - `GetUsage` returns `used_bytes`, `quota_bytes`, and `track_count`.
 

@@ -266,18 +266,16 @@ impl Locker {
 
     pub async fn delete_track(&self, user_id: Uuid, track_id: &str) -> Result<(), Status> {
         let id = parse_track_id(track_id)?;
-        let (found, orphaned_key) = self
+        let storage = self.storage.clone();
+        let (found, _) = self
             .db
-            .delete_locker_track(user_id, id)
+            .delete_locker_track(user_id, id, move |key| {
+                Box::pin(async move { storage.delete(&key).await.map_err(|e| e.to_string()) })
+            })
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         if !found {
             return Err(Status::not_found("track not found"));
-        }
-        if let Some(key) = orphaned_key
-            && let Err(error) = self.storage.delete(&key).await
-        {
-            tracing::warn!(%error, %key, "failed to delete orphaned locker blob");
         }
         Ok(())
     }

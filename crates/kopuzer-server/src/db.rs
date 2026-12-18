@@ -1095,10 +1095,19 @@ impl Database {
     /// Deletes a track owned by `user_id`. Returns `(found, orphaned_object_key)`
     /// where the key is set when the blob's reference count reached zero and the
     /// blob row has been removed.
+    /// Delete one of the user's tracks. When it was the last reference to its
+    /// blob, `delete_blob` removes the stored object *before* the transaction
+    /// commits, while the blob row is still locked: a concurrent upload of the
+    /// same content blocks on that row and, once it sees the row gone, writes
+    /// the object again. Deleting after commit could remove that fresh object
+    /// and leave the new track pointing at nothing. A failed object delete is
+    /// logged and only leaks storage. Returns whether a track was deleted and
+    /// the object key that was removed, if any.
     pub async fn delete_locker_track(
         &self,
         user_id: Uuid,
         track_id: Uuid,
+        delete_blob: impl FnOnce(String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
     ) -> Result<(bool, Option<String>), DbError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
@@ -1133,6 +1142,9 @@ impl Database {
                 .bind(&blob_hash)
                 .execute(&mut *tx)
                 .await?;
+            if let Err(error) = delete_blob(object_key.clone()).await {
+                tracing::warn!(%error, key = %object_key, "failed to delete orphaned locker blob");
+            }
             orphan_key = Some(object_key);
         }
 

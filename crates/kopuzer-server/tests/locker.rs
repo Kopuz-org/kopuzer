@@ -554,3 +554,38 @@ async fn paginates_newest_first_and_rejects_bad_tokens() {
     assert_eq!(err.code(), Code::InvalidArgument);
     env.cleanup().await;
 }
+
+#[tokio::test]
+async fn deleting_the_last_copy_never_removes_a_concurrent_reupload() {
+    let Some(env) = setup(1 << 30, 1 << 20).await else {
+        return;
+    };
+    let alice = env.user().await;
+    let bob = env.user().await;
+    // Race Alice deleting the only reference against Bob uploading the same
+    // bytes. Whatever order they land in, Bob's track must stay playable.
+    for round in 0..25 {
+        let data = unique_bytes(4096);
+        let track = upload(&env.locker, alice, "a.mp3", &data).await.unwrap();
+        let (deleted, uploaded) = tokio::join!(
+            env.locker.delete_track(alice, &track.id),
+            upload(&env.locker, bob, "b.mp3", &data),
+        );
+        deleted.unwrap();
+        let uploaded = uploaded.unwrap();
+        let streamed = collect_stream(
+            &env.locker,
+            bob,
+            StreamTrackRequest {
+                track_id: uploaded.id.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("round {round}: bob's track lost its blob: {error}"));
+        assert_eq!(streamed, data, "round {round}");
+        env.locker.delete_track(bob, &uploaded.id).await.unwrap();
+        assert!(!env.stored_path(&sha256(&data)).exists());
+    }
+    env.cleanup().await;
+}
