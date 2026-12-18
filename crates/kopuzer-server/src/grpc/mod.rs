@@ -1,6 +1,8 @@
-//! Tonic gRPC service implementations for Auth, E2EE Sync, Remote Control, Jam, and Music Locker.
+//! Tonic gRPC service implementations for Auth, E2EE Sync, Remote Control, Jam, Music Locker,
+//! and Family accounts.
 
 pub mod auth;
+pub mod family;
 pub mod jam;
 pub mod locker;
 pub mod remote;
@@ -16,6 +18,7 @@ use crate::auth::passkey::PasskeyService;
 use crate::auth::{AuthenticatedUser, verify_access_token};
 use crate::config::Config;
 use crate::db::Database;
+use crate::family::FamilyService;
 use crate::locker::Locker;
 use crate::redis_store::{RateLimitStatus, RedisStore};
 use crate::telemetry::Metrics;
@@ -28,6 +31,7 @@ pub struct AppState {
     pub oauth: OAuthVerifier,
     pub passkeys: PasskeyService,
     pub locker: Locker,
+    pub family: FamilyService,
     pub metrics: Arc<Metrics>,
 }
 

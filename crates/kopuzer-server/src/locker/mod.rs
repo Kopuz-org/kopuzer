@@ -285,6 +285,16 @@ impl Locker {
         user_id: Uuid,
         req: StreamTrackRequest,
     ) -> Result<TrackChunkStream, Status> {
+        self.stream_track_for_owner(user_id, req).await
+    }
+
+    /// Streams a track as if `owner_user_id` were requesting it. Callers such
+    /// as the family service validate cross-user sharing before calling this.
+    pub async fn stream_track_for_owner(
+        &self,
+        owner_user_id: Uuid,
+        req: StreamTrackRequest,
+    ) -> Result<TrackChunkStream, Status> {
         match StreamQuality::try_from(req.quality) {
             Ok(StreamQuality::Unspecified | StreamQuality::Original) => {}
             Ok(_) => {
@@ -298,7 +308,7 @@ impl Locker {
         let id = parse_track_id(&req.track_id)?;
         let row = self
             .db
-            .get_locker_track(user_id, id)
+            .get_locker_track(owner_user_id, id)
             .await
             .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::not_found("track not found"))?;

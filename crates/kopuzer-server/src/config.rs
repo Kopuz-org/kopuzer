@@ -16,6 +16,7 @@ pub struct Config {
     pub oauth: OAuthConfig,
     pub passkey: PasskeyConfig,
     pub locker: LockerConfig,
+    pub family: FamilyConfig,
     pub telemetry: TelemetryConfig,
 }
 
@@ -185,6 +186,46 @@ impl LockerConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct FamilyConfig {
+    pub max_members: u32,
+    pub invite_ttl_secs: u64,
+}
+
+impl Default for FamilyConfig {
+    fn default() -> Self {
+        Self {
+            max_members: 12,
+            invite_ttl_secs: 86_400,
+        }
+    }
+}
+
+impl FamilyConfig {
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let default = Self::default();
+        let max_members =
+            parse_u64_lookup(&lookup, "FAMILY_MAX_MEMBERS", default.max_members as u64)?;
+        if max_members < 2 {
+            bail!("FAMILY_MAX_MEMBERS must be at least 2");
+        }
+        let max_members = u32::try_from(max_members).context("FAMILY_MAX_MEMBERS is too large")?;
+        let invite_ttl_secs =
+            parse_u64_lookup(&lookup, "FAMILY_INVITE_TTL_SECS", default.invite_ttl_secs)?;
+        if invite_ttl_secs < 60 {
+            bail!("FAMILY_INVITE_TTL_SECS must be at least 60");
+        }
+        Ok(Self {
+            max_members,
+            invite_ttl_secs,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct TelemetryConfig {
     /// Default OFF (`OTEL_ENABLED=false`). When turned on, exports OTLP traces
     /// and metrics so Grafana / Tempo / Prometheus can ingest them.
@@ -263,6 +304,7 @@ impl Config {
                 rp_name: env_or("WEBAUTHN_RP_NAME", "Kopuz"),
             },
             locker: LockerConfig::from_env()?,
+            family: FamilyConfig::from_env()?,
             telemetry: TelemetryConfig {
                 otel_enabled,
                 otlp_endpoint: env_or("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317"),
@@ -407,5 +449,25 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cfg.tmp_dir, PathBuf::from("/tmp/kopuzer"));
+    }
+
+    fn family_from(pairs: &[(&str, &str)]) -> Result<FamilyConfig> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        FamilyConfig::from_lookup(|key| map.get(key).cloned())
+    }
+
+    #[test]
+    fn family_defaults_and_validation() {
+        let cfg = family_from(&[]).unwrap();
+        assert_eq!(cfg.max_members, 12);
+        assert_eq!(cfg.invite_ttl_secs, 86_400);
+        assert!(family_from(&[("FAMILY_MAX_MEMBERS", "1")]).is_err());
+        assert!(family_from(&[("FAMILY_MAX_MEMBERS", "4")]).is_ok());
+        assert!(family_from(&[("FAMILY_INVITE_TTL_SECS", "59")]).is_err());
+        assert!(family_from(&[("FAMILY_INVITE_TTL_SECS", "60")]).is_ok());
+        assert!(family_from(&[("FAMILY_MAX_MEMBERS", "many")]).is_err());
     }
 }

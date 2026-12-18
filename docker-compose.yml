@@ -11,7 +11,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Locker)
+      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Locker, Family)
       - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks)
     volumes:
       - locker_data:/var/lib/kopuzer/locker
@@ -52,6 +52,9 @@ services:
       LOCKER_S3_ACCESS_KEY: ${LOCKER_S3_ACCESS_KEY:-}
       LOCKER_S3_SECRET_KEY: ${LOCKER_S3_SECRET_KEY:-}
       LOCKER_S3_PATH_STYLE: ${LOCKER_S3_PATH_STYLE:-true}
+      # Family / household accounts
+      FAMILY_MAX_MEMBERS: ${FAMILY_MAX_MEMBERS:-12}
+      FAMILY_INVITE_TTL_SECS: ${FAMILY_INVITE_TTL_SECS:-86400}
       # Telemetry (default OFF; enable with OTEL_ENABLED=true and `--profile telemetry`)
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}

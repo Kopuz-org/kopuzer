@@ -4,12 +4,13 @@ This document specifies the system architecture, wire contracts, security bounda
 
 ## 1. System Overview & Goals
 
-Kopuzer provides four capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
+Kopuzer provides five capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
 
 1. **End-to-End Encrypted State Sync (`SyncService`):** Lossless synchronization of listening logs, favorites, playlists, playlist folders, settings, and queue handoff snapshots across desktop and mobile devices, even when devices are never online simultaneously.
 2. **Anywhere Remote Control (`RemoteControlService`):** Encrypted bidirectional command relay between a user's online Kopuz daemons over any network (Wi-Fi or cellular) without NAT traversal or port forwarding.
 3. **Listen-Together Jam Rooms (`JamService`):** Real-time shared listening rooms with server-authoritative playback clocks and portable cross-backend track descriptors.
 4. **Music Locker (`LockerService`):** Per-user private uploads of audio files stored in S3/MinIO (or a local filesystem backend for development) and streamed to any of the user's devices with range requests, content-hash deduplication, and per-user quotas.
+5. **Family & Household Accounts (`FamilyService`):** Shared household libraries on top of the music locker or self-host mode, with separate member profiles, roles, single-use invites, opt-in locker sharing, and optional parental controls.
 
 ### Design Principles
 
@@ -49,7 +50,7 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `LockerService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `LockerService`, `FamilyService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
 | `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
@@ -64,6 +65,7 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
 | `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
 | `LockerService` | `UploadTrack`, `ListTracks`, `GetTrack`, `DeleteTrack`, `StreamTrack`, `GetUsage` | Client stream (`UploadTrack`), server stream (`StreamTrack`) | Bearer JWT |
+| `FamilyService` | `CreateFamily`, `GetFamily`, `UpdateFamily`, `DeleteFamily`, `CreateInvite`, `JoinFamily`, `LeaveFamily`, `RemoveMember`, `UpdateMember`, `SetParentalControls`, `GetParentalControls`, `ListFamilyTracks`, `StreamFamilyTrack` | Server stream (`StreamFamilyTrack`) | Bearer JWT |
 
 ## 4. Authentication & Security Architecture
 
@@ -225,9 +227,47 @@ Configuration is validated at startup: `s3` requires endpoint, bucket, access ke
 - `StreamTrack` serves `STREAM_QUALITY_UNSPECIFIED` and `STREAM_QUALITY_ORIGINAL` as the stored bytes with `transcoded = false`; the Opus/AAC qualities currently return `UNIMPLEMENTED`.
 - Byte ranges are supported via `offset` and `length` (`length = 0` streams to the end). `offset > size` returns `OUT_OF_RANGE`, while `offset == size` yields an empty stream. Chunks are emitted at most 64 KiB each with `content_type`, absolute `offset`, and `total_size`.
 
-## 9. Data Model & Redis Keyspace
+## 9. Family & Household Accounts (`FamilyService`)
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql` and `20261218000002_music_locker.sql`)
+Households share a music library across separate Kopuz profiles. Every RPC requires a Bearer JWT, and a user belongs to at most one family at a time.
+
+### Family Model and Member Isolation
+
+- **Separate accounts:** Every family member is a distinct Kopuz user account with its own user ID, devices, and E2EE sync state. Favorites, listening history, playlists, and settings stay isolated per `user_id` because they are synced under that member's own account key.
+- **Family display overrides:** `FamilyMember.profile_name` (max 80 chars) and `avatar_url` (max 512 chars) are family-level display overrides only. `profile_name` falls back to the account `display_name` in `owner_display_name`; an empty avatar override falls back to the account avatar.
+- **Roles:** `OWNER`, `ADULT`, and `CHILD`. A family has exactly one owner. The owner can rename the family, delete it, change roles, transfer ownership, remove non-owners, edit non-owner profiles and sharing, and manage parental controls. Adults can rename the family, create invites, remove non-owner members, and manage parental controls, but cannot delete the family, change roles, or remove the owner. Children cannot invite, remove, or manage controls. Any member can update their own profile and sharing.
+- **Ownership transfer:** `UpdateMember` with `update_role = true` and `role = FAMILY_ROLE_OWNER` transfers ownership to another member who is currently an `ADULT`; the outgoing owner becomes an `ADULT` in the same transaction.
+- **Leaving and removal:** An owner with remaining members must transfer ownership or remove them before leaving; the last member leaving deletes the family. `RemoveMember` cannot target the owner or yourself (use `LeaveFamily`).
+
+### Invites and Limits
+
+- Codes are 8 characters drawn from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`, single-use, and expire after `FAMILY_INVITE_TTL_SECS` (default `86400`, minimum `60`).
+- `CreateInvite` is available to owners and adults. `FAMILY_ROLE_UNSPECIFIED` defaults to `ADULT`; `FAMILY_ROLE_OWNER` is coerced to `ADULT`; `CHILD` is allowed.
+- `JoinFamily` validates the code, expiry, single-use state, caller's current family membership, and `FAMILY_MAX_MEMBERS` (default `12`, minimum `2`) inside one transaction with row locks on the invite and family rows. Concurrent joins with the same code therefore succeed for exactly one caller.
+
+### Shared Libraries
+
+- Locker sharing is opt-in per member: `share_locker` defaults to `false`. `ListFamilyTracks` returns tracks owned by members of the caller's family with `share_locker = true`; a member's own tracks appear in the family listing only when their own `share_locker` is also `true`.
+- Results are ordered newest first by `(created_at DESC, id DESC)`, with `limit` defaulting to `100` and capped at `500`, and an opaque keyset `page_token`.
+- `StreamFamilyTrack` accepts a track when the caller owns it or the owner shares their locker and both are in the same family; otherwise it returns `NOT_FOUND`. It validates parental controls before delegating to the locker's range streaming. As in `LockerService`, only `STREAM_QUALITY_UNSPECIFIED` and `STREAM_QUALITY_ORIGINAL` are currently served; other qualities return `UNIMPLEMENTED`.
+
+### Parental Controls
+
+- Controls are stored per child member and can be set by the owner or an adult. Reading is allowed for the child themselves or for an owner/adult in the same family; owner/adult self-reads return defaults.
+- `allow_explicit = false` hides explicit tracks from that child's `ListFamilyTracks` results and rejects explicit tracks in `StreamFamilyTrack` with `PERMISSION_DENIED`.
+- `allowed_start_minute_utc` and `allowed_end_minute_utc` are UTC minutes in `0..=1440`. Both `0` means all day; otherwise the window is `[start, end)` and wraps across midnight when `start > end`. Streaming outside the window returns `PERMISSION_DENIED` (`outside allowed hours`). Equal non-zero start and end values are rejected.
+- `max_track_duration_ms` is stored and returned (`0` means unlimited). Locker track metadata does not carry duration yet, so this limit is informational until duration metadata is added to the locker contract.
+
+### Family Configuration
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `FAMILY_MAX_MEMBERS` | `12` | Maximum members per family, minimum `2` |
+| `FAMILY_INVITE_TTL_SECS` | `86400` | Invite lifetime in seconds, minimum `60` |
+
+## 10. Data Model & Redis Keyspace
+
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `20261218000002_music_locker.sql`, and `20261218000010_family_accounts.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -241,6 +281,10 @@ Configuration is validated at startup: `s3` requires endpoint, bucket, access ke
 | `jam_rooms` | `id UUID` | Unique `invite_code` | Persistent Jam room metadata and JSONB playback/queue state |
 | `locker_blobs` | `hash TEXT` | Unique object per hash, `ref_count` | Global content-addressed locker blob metadata |
 | `locker_tracks` | `id UUID` | Index `(user_id, created_at DESC, id DESC)`, index `blob_hash` | Per-user music locker tracks referencing `locker_blobs` |
+| `families` | `id UUID` | `owner_user_id` references `users` | Household metadata and current owner |
+| `family_members` | `(family_id, user_id)` | Unique `user_id` (one family per user), role, profile overrides, `share_locker` | Family memberships and roles |
+| `family_invites` | `code TEXT` | Index `family_id` | Single-use invites with role, expiry, and `used_at` |
+| `family_parental_controls` | `(family_id, user_id)` | Composite FK to `family_members` with cascade | Per-child explicit and allowed-hours controls |
 
 ### Redis Keyspace & Pub/Sub Channels
 
@@ -256,7 +300,7 @@ Configuration is validated at startup: `s3` requires endpoint, bucket, access ke
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
 
-## 10. Observability & Telemetry (Default OFF)
+## 11. Observability & Telemetry (Default OFF)
 
 Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METRICS_ENABLED` (default mirrors `OTEL_ENABLED`):
 
@@ -272,7 +316,7 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 
-## 11. Deployment & Operations
+## 12. Deployment & Operations
 
 - **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`.
 - **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources). The music locker uses a local volume by default; S3/MinIO is optional and enabled with `LOCKER_STORAGE_BACKEND=s3` plus the `LOCKER_S3_*` variables.
