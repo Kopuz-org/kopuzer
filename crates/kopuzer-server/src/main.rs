@@ -3,6 +3,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use kopuzer_proto::FILE_DESCRIPTOR_SET;
 use kopuzer_proto::v1::auth_service_server::AuthServiceServer;
+use kopuzer_proto::v1::backup_service_server::BackupServiceServer;
 use kopuzer_proto::v1::jam_service_server::JamServiceServer;
 use kopuzer_proto::v1::pairing_service_server::PairingServiceServer;
 use kopuzer_proto::v1::remote_control_service_server::RemoteControlServiceServer;
@@ -16,6 +17,7 @@ use kopuzer_server::config::Config;
 use kopuzer_server::db::Database;
 use kopuzer_server::grpc::AppState;
 use kopuzer_server::grpc::auth::AuthGrpc;
+use kopuzer_server::grpc::backup::BackupGrpc;
 use kopuzer_server::grpc::jam::JamGrpc;
 use kopuzer_server::grpc::pairing::PairingGrpc;
 use kopuzer_server::grpc::remote::RemoteGrpc;
@@ -103,6 +105,9 @@ async fn main() -> Result<()> {
         .set_serving::<PairingServiceServer<PairingGrpc>>()
         .await;
     health_reporter
+        .set_serving::<BackupServiceServer<BackupGrpc>>()
+        .await;
+    health_reporter
         .set_serving::<ScrobbleServiceServer<ScrobbleGrpc>>()
         .await;
 
@@ -122,6 +127,12 @@ async fn main() -> Result<()> {
         )))
         .add_service(JamServiceServer::new(JamGrpc::new(state.clone())))
         .add_service(PairingServiceServer::new(PairingGrpc::new(state.clone())))
+        .add_service(
+            // tonic decodes at most 4 MiB by default; a backup may be up to
+            // BACKUP_MAX_BYTES of ciphertext plus its envelope.
+            BackupServiceServer::new(BackupGrpc::new(state.clone()))
+                .max_decoding_message_size(config.backup.max_bytes.saturating_add(64 * 1024)),
+        )
         .add_service(ScrobbleServiceServer::new(ScrobbleGrpc::new(state.clone())))
         .serve_with_shutdown(config.grpc_addr, shutdown_signal());
 

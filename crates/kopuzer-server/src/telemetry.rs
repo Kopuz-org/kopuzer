@@ -35,6 +35,8 @@ pub struct Metrics {
     pub sync_ops_pushed_total: IntCounter,
     pub pairing_sessions_created_total: IntCounter,
     pub pairing_sessions_completed_total: IntCounter,
+    pub backups_uploaded_total: IntCounter,
+    pub backups_deleted_total: IntCounter,
     pub active_device_tunnels: IntGauge,
     pub active_jam_members: IntGauge,
 }
@@ -67,6 +69,14 @@ impl Metrics {
             "kopuzer_pairing_sessions_completed_total",
             "Total QR device pairing sessions completed with a sealed key",
         )?;
+        let backups_uploaded_total = IntCounter::new(
+            "kopuzer_backups_uploaded_total",
+            "Total encrypted full backups stored",
+        )?;
+        let backups_deleted_total = IntCounter::new(
+            "kopuzer_backups_deleted_total",
+            "Total encrypted full backups deleted",
+        )?;
         let active_device_tunnels = IntGauge::new(
             "kopuzer_active_device_tunnels",
             "Currently connected remote-control device streams",
@@ -82,6 +92,8 @@ impl Metrics {
         registry.register(Box::new(sync_ops_pushed_total.clone()))?;
         registry.register(Box::new(pairing_sessions_created_total.clone()))?;
         registry.register(Box::new(pairing_sessions_completed_total.clone()))?;
+        registry.register(Box::new(backups_uploaded_total.clone()))?;
+        registry.register(Box::new(backups_deleted_total.clone()))?;
         registry.register(Box::new(active_device_tunnels.clone()))?;
         registry.register(Box::new(active_jam_members.clone()))?;
 
@@ -93,6 +105,8 @@ impl Metrics {
             sync_ops_pushed_total,
             pairing_sessions_created_total,
             pairing_sessions_completed_total,
+            backups_uploaded_total,
+            backups_deleted_total,
             active_device_tunnels,
             active_jam_members,
         })

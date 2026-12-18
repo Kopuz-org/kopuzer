@@ -15,6 +15,7 @@ pub struct Config {
     pub oauth: OAuthConfig,
     pub passkey: PasskeyConfig,
     pub pairing: PairingConfig,
+    pub backup: BackupConfig,
     pub telemetry: TelemetryConfig,
     pub scrobble: ScrobbleConfig,
 }
@@ -77,6 +78,17 @@ pub struct PasskeyConfig {
 pub struct PairingConfig {
     /// How long a pairing session, token, and short code remain valid.
     pub ttl: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupConfig {
+    /// Maximum accepted ciphertext size for one encrypted backup.
+    pub max_bytes: usize,
+    /// Number of newest backups kept per (user, device).
+    pub max_per_device: i64,
+    /// Number of backups kept per user across all devices. Retention is per
+    /// device, so without this a caller could keep adding device ids.
+    pub max_per_user: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +204,11 @@ impl Config {
             pairing: PairingConfig {
                 ttl: Duration::from_secs(u64_env("PAIRING_TTL_SECS", 120).max(30)),
             },
+            backup: BackupConfig {
+                max_bytes: usize_env("BACKUP_MAX_BYTES", 64 * 1024 * 1024),
+                max_per_device: i64_env("BACKUP_MAX_PER_DEVICE", 5).max(1),
+                max_per_user: i64_env("BACKUP_MAX_PER_USER", 20).max(1),
+            },
             telemetry: TelemetryConfig {
                 otel_enabled,
                 otlp_endpoint: env_or("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317"),
@@ -259,6 +276,20 @@ fn u64_env(key: &str, default: u64) -> u64 {
 }
 
 fn u32_env(key: &str, default: u32) -> u32 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn usize_env(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn i64_env(key: &str, default: i64) -> i64 {
     std::env::var(key)
         .ok()
         .and_then(|v| v.trim().parse().ok())

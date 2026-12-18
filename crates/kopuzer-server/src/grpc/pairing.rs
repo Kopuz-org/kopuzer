@@ -398,8 +398,8 @@ mod tests {
     use crate::auth::oauth::OAuthVerifier;
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
-        Config, JwtConfig, OAuthConfig, PairingConfig, PasskeyConfig, RateLimitConfig,
-        ScrobbleConfig, TelemetryConfig,
+        BackupConfig, Config, JwtConfig, OAuthConfig, PairingConfig, PasskeyConfig,
+        RateLimitConfig, ScrobbleConfig, TelemetryConfig,
     };
     use crate::db::Database;
     use crate::grpc::AppState;
@@ -441,6 +441,11 @@ mod tests {
                 rp_name: "Kopuz".into(),
             },
             pairing: PairingConfig { ttl },
+            backup: BackupConfig {
+                max_bytes: 64 * 1024 * 1024,
+                max_per_device: 5,
+                max_per_user: 20,
+            },
             telemetry: TelemetryConfig {
                 otel_enabled: false,
                 otlp_endpoint: String::new(),
