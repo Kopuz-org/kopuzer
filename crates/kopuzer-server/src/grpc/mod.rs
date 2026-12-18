@@ -1,7 +1,10 @@
 //! Tonic gRPC service implementations for Auth, E2EE Sync, Remote Control, Jam, Social, and Scrobble.
 
 pub mod auth;
+pub mod backup;
 pub mod jam;
+pub mod library;
+pub mod pairing;
 pub mod remote;
 pub mod scrobble;
 pub mod social;
@@ -18,6 +21,7 @@ use crate::auth::{AuthenticatedUser, verify_access_token};
 use crate::config::Config;
 use crate::db::Database;
 use crate::redis_store::{RateLimitStatus, RedisStore};
+use crate::self_host::SelfHostLibrary;
 use crate::telemetry::Metrics;
 
 #[derive(Clone)]
@@ -28,6 +32,7 @@ pub struct AppState {
     pub oauth: OAuthVerifier,
     pub passkeys: PasskeyService,
     pub metrics: Arc<Metrics>,
+    pub library: Arc<SelfHostLibrary>,
 }
 
 impl AppState {

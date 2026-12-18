@@ -11,8 +11,12 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Social, Scrobble)
+      - "50051:50051" # gRPC (Auth, Sync, Backup, RemoteControl, Jam, Library, Pairing, Social, Scrobble)
       - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks, playlist shares)
+    # Self-host music library (optional): mount a read-only music folder and set
+    # SELF_HOST_MUSIC_DIR to the mount path inside the container (for example /music).
+    # volumes:
+    #   - /path/to/your/music:/music:ro
     environment:
       KOPUZER_GRPC_ADDR: 0.0.0.0:50051
       KOPUZER_HTTP_ADDR: 0.0.0.0:8080
@@ -22,6 +26,11 @@ services:
       JWT_ISSUER: ${JWT_ISSUER:-kopuzer}
       RATE_LIMIT_MAX_LOGIN_ATTEMPTS: ${RATE_LIMIT_MAX_LOGIN_ATTEMPTS:-3}
       RATE_LIMIT_COOLDOWN_SECS: ${RATE_LIMIT_COOLDOWN_SECS:-3600}
+      PAIRING_TTL_SECS: ${PAIRING_TTL_SECS:-120}
+      # Encrypted full backups
+      BACKUP_MAX_BYTES: ${BACKUP_MAX_BYTES:-67108864}
+      BACKUP_MAX_PER_DEVICE: ${BACKUP_MAX_PER_DEVICE:-5}
+      BACKUP_MAX_PER_USER: ${BACKUP_MAX_PER_USER:-20}
       # OAuth providers (optional; omit to disable)
       OAUTH_GOOGLE_CLIENT_ID: ${OAUTH_GOOGLE_CLIENT_ID:-}
       OAUTH_GOOGLE_CLIENT_SECRET: ${OAUTH_GOOGLE_CLIENT_SECRET:-}
@@ -41,6 +50,10 @@ services:
       # Social features
       SOCIAL_NOW_PLAYING_TTL_SECS: ${SOCIAL_NOW_PLAYING_TTL_SECS:-600}
       PLAYLIST_SHARE_TTL_SECS: ${PLAYLIST_SHARE_TTL_SECS:-7776000}
+      # Optional self-host music library
+      SELF_HOST_MUSIC_DIR: ${SELF_HOST_MUSIC_DIR:-}
+      SELF_HOST_SCAN_ON_STARTUP: ${SELF_HOST_SCAN_ON_STARTUP:-true}
+      SELF_HOST_RESCAN_INTERVAL_SECS: ${SELF_HOST_RESCAN_INTERVAL_SECS:-0}
       # Opt-in scrobble relay (plaintext listen metadata only for enabled users)
       SCROBBLE_RELAY_ENABLED: ${SCROBBLE_RELAY_ENABLED:-true}
       LASTFM_API_KEY: ${LASTFM_API_KEY:-}

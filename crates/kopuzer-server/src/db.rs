@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, QueryBuilder};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -30,6 +30,8 @@ pub enum DbError {
     PermissionDenied(String),
     #[error("{0}")]
     QuotaExceeded(String),
+    #[error("backup limit of {0} per user reached")]
+    BackupQuotaExceeded(i64),
     #[error("snapshot was modified since the expected version")]
     SnapshotConflict,
     #[error("database error: {0}")]
@@ -137,6 +139,42 @@ pub struct SyncSnapshotRow {
 }
 
 #[derive(Debug, Clone, FromRow)]
+pub struct BackupMetaRow {
+    pub id: Uuid,
+    pub device_id: String,
+    pub label: String,
+    pub schema_version: i32,
+    pub size_bytes: i64,
+    pub key_version: i32,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct BackupRow {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub device_id: String,
+    pub label: String,
+    pub schema_version: i32,
+    pub ciphertext: Vec<u8>,
+    pub nonce: Vec<u8>,
+    pub key_version: i32,
+    pub size_bytes: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewBackup<'a> {
+    pub user_id: Uuid,
+    pub device_id: &'a str,
+    pub label: &'a str,
+    pub schema_version: i32,
+    pub ciphertext: &'a [u8],
+    pub nonce: &'a [u8],
+    pub key_version: i32,
+}
+
+#[derive(Debug, Clone, FromRow)]
 pub struct JamRoomRow {
     pub id: Uuid,
     pub invite_code: String,
@@ -240,6 +278,71 @@ pub struct PlaylistShareRow {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+}
+#[derive(Debug, Clone, FromRow)]
+pub struct LibraryTrackRow {
+    pub id: Uuid,
+    pub relative_path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track_number: i32,
+    pub duration_ms: i64,
+    pub size_bytes: i64,
+    pub content_type: String,
+    pub explicit: bool,
+    pub mtime_unix_ms: i64,
+    pub available: bool,
+    pub scanned_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScannedLibraryTrack {
+    pub relative_path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track_number: i32,
+    pub duration_ms: i64,
+    pub size_bytes: i64,
+    pub content_type: String,
+    pub explicit: bool,
+    pub mtime_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryScanSummary {
+    pub added: u32,
+    pub updated: u32,
+    pub removed: u32,
+    pub total: u32,
+}
+
+#[derive(Debug, Clone, Default, FromRow)]
+pub struct LibraryStatsRow {
+    pub track_count: i64,
+    pub total_bytes: i64,
+    pub last_scanned_at: Option<DateTime<Utc>>,
+}
+
+const LIBRARY_COLUMNS: &str = "id, relative_path, title, artist, album, track_number, duration_ms, size_bytes, content_type, explicit, mtime_unix_ms, available, scanned_at, updated_at";
+const LIBRARY_SCAN_BATCH: usize = 500;
+
+pub(crate) fn escape_like_pattern(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len() + 2);
+    escaped.push('%');
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('%');
+    escaped
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1029,6 +1132,140 @@ impl Database {
         Ok(row)
     }
 
+    /// Store an encrypted backup and trim older backups for the same device so
+    /// only the newest `max_per_device` remain. If the user would then hold
+    /// more than `max_per_user` backups across all devices, nothing is stored
+    /// and `BackupQuotaExceeded` is returned. Runs in one transaction.
+    pub async fn upload_backup(
+        &self,
+        backup: &NewBackup<'_>,
+        max_per_device: i64,
+        max_per_user: i64,
+    ) -> Result<BackupMetaRow, DbError> {
+        let max_per_device = max_per_device.max(1);
+        let max_per_user = max_per_user.max(1);
+        let mut tx = self.pool.begin().await?;
+        // Serialize uploads per user so concurrent uploads cannot both observe
+        // the same row counts and skip trimming or the per-user limit.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('backup:' || $1::text, 0))")
+            .bind(backup.user_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let size_bytes = i64::try_from(backup.ciphertext.len()).unwrap_or(i64::MAX);
+        let row = sqlx::query_as::<_, BackupMetaRow>(
+            r#"
+            INSERT INTO encrypted_backups (id, user_id, device_id, label, schema_version, ciphertext, nonce, key_version, size_bytes)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            RETURNING id, device_id, label, schema_version, size_bytes, key_version, created_at
+            "#,
+        )
+        .bind(Uuid::new_v4())
+        .bind(backup.user_id)
+        .bind(backup.device_id)
+        .bind(backup.label)
+        .bind(backup.schema_version)
+        .bind(backup.ciphertext)
+        .bind(backup.nonce)
+        .bind(backup.key_version)
+        .bind(size_bytes)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            DELETE FROM encrypted_backups
+            WHERE id IN (
+                SELECT id
+                FROM encrypted_backups
+                WHERE user_id = $1 AND device_id = $2
+                ORDER BY created_at DESC, id DESC
+                OFFSET $3
+            )
+            "#,
+        )
+        .bind(backup.user_id)
+        .bind(backup.device_id)
+        .bind(max_per_device)
+        .execute(&mut *tx)
+        .await?;
+
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM encrypted_backups WHERE user_id = $1")
+                .bind(backup.user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if total > max_per_user {
+            tx.rollback().await?;
+            return Err(DbError::BackupQuotaExceeded(max_per_user));
+        }
+
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn list_backups(
+        &self,
+        user_id: Uuid,
+        device_id: Option<&str>,
+    ) -> Result<Vec<BackupMetaRow>, DbError> {
+        let rows = if let Some(device_id) = device_id.filter(|s| !s.trim().is_empty()) {
+            sqlx::query_as::<_, BackupMetaRow>(
+                r#"
+                SELECT id, device_id, label, schema_version, size_bytes, key_version, created_at
+                FROM encrypted_backups
+                WHERE user_id = $1 AND device_id = $2
+                ORDER BY created_at DESC, id DESC
+                "#,
+            )
+            .bind(user_id)
+            .bind(device_id)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query_as::<_, BackupMetaRow>(
+                r#"
+                SELECT id, device_id, label, schema_version, size_bytes, key_version, created_at
+                FROM encrypted_backups
+                WHERE user_id = $1
+                ORDER BY created_at DESC, id DESC
+                "#,
+            )
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows)
+    }
+
+    pub async fn get_backup(
+        &self,
+        user_id: Uuid,
+        backup_id: Uuid,
+    ) -> Result<Option<BackupRow>, DbError> {
+        let row = sqlx::query_as::<_, BackupRow>(
+            r#"
+            SELECT id, user_id, device_id, label, schema_version, ciphertext, nonce, key_version, size_bytes, created_at
+            FROM encrypted_backups
+            WHERE id = $1 AND user_id = $2
+            "#,
+        )
+        .bind(backup_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn delete_backup(&self, user_id: Uuid, backup_id: Uuid) -> Result<bool, DbError> {
+        let result = sqlx::query("DELETE FROM encrypted_backups WHERE id = $1 AND user_id = $2")
+            .bind(backup_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn create_jam_room(
         &self,
         host_user_id: Uuid,
@@ -1166,6 +1403,205 @@ impl Database {
         Ok(row)
     }
 
+    pub async fn apply_library_scan(
+        &self,
+        tracks: &[ScannedLibraryTrack],
+    ) -> Result<LibraryScanSummary, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let select_existing = format!("SELECT {LIBRARY_COLUMNS} FROM library_tracks FOR UPDATE");
+        let existing_rows = sqlx::query_as::<_, LibraryTrackRow>(&select_existing)
+            .fetch_all(&mut *tx)
+            .await?;
+        let existing: std::collections::HashMap<String, LibraryTrackRow> = existing_rows
+            .into_iter()
+            .map(|row| (row.relative_path.clone(), row))
+            .collect();
+
+        let now = Utc::now();
+        let mut seen = std::collections::HashSet::with_capacity(tracks.len());
+        let mut inserts: Vec<(Uuid, &ScannedLibraryTrack)> = Vec::new();
+        let mut updates: Vec<&ScannedLibraryTrack> = Vec::new();
+        let mut unchanged: Vec<String> = Vec::new();
+
+        for track in tracks {
+            if !seen.insert(track.relative_path.clone()) {
+                continue;
+            }
+            match existing.get(&track.relative_path) {
+                None => inserts.push((Uuid::new_v4(), track)),
+                Some(row) => {
+                    let changed = row.title != track.title
+                        || row.artist != track.artist
+                        || row.album != track.album
+                        || row.track_number != track.track_number
+                        || row.duration_ms != track.duration_ms
+                        || row.size_bytes != track.size_bytes
+                        || row.content_type != track.content_type
+                        || row.explicit != track.explicit
+                        || row.mtime_unix_ms != track.mtime_unix_ms
+                        || !row.available;
+                    if changed {
+                        updates.push(track);
+                    } else {
+                        unchanged.push(track.relative_path.clone());
+                    }
+                }
+            }
+        }
+
+        // Missing files are marked unavailable rather than deleted, so a file
+        // that comes back at the same path keeps its track id and client
+        // references to it stay valid.
+        let mut removed_paths: Vec<String> = existing
+            .values()
+            .filter(|row| row.available && !seen.contains(&row.relative_path))
+            .map(|row| row.relative_path.clone())
+            .collect();
+        removed_paths.sort();
+        if !removed_paths.is_empty() {
+            sqlx::query(
+                "UPDATE library_tracks SET available = FALSE, updated_at = NOW() WHERE relative_path = ANY($1)",
+            )
+                .bind(&removed_paths)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        for chunk in inserts.chunks(LIBRARY_SCAN_BATCH) {
+            let mut builder = QueryBuilder::new(
+                "INSERT INTO library_tracks (id, relative_path, title, artist, album, track_number, duration_ms, size_bytes, content_type, explicit, mtime_unix_ms, available, scanned_at, updated_at) ",
+            );
+            builder.push_values(chunk, |mut row, (id, track)| {
+                row.push_bind(*id)
+                    .push_bind(&track.relative_path)
+                    .push_bind(&track.title)
+                    .push_bind(&track.artist)
+                    .push_bind(&track.album)
+                    .push_bind(track.track_number)
+                    .push_bind(track.duration_ms)
+                    .push_bind(track.size_bytes)
+                    .push_bind(&track.content_type)
+                    .push_bind(track.explicit)
+                    .push_bind(track.mtime_unix_ms)
+                    .push_bind(true)
+                    .push_bind(now)
+                    .push_bind(now);
+            });
+            builder.build().execute(&mut *tx).await?;
+        }
+
+        for chunk in updates.chunks(LIBRARY_SCAN_BATCH) {
+            let mut builder = QueryBuilder::new(
+                "INSERT INTO library_tracks (id, relative_path, title, artist, album, track_number, duration_ms, size_bytes, content_type, explicit, mtime_unix_ms, available, scanned_at, updated_at) ",
+            );
+            builder.push_values(chunk, |mut row, track| {
+                let id = existing
+                    .get(&track.relative_path)
+                    .map(|row| row.id)
+                    .unwrap_or_else(Uuid::new_v4);
+                row.push_bind(id)
+                    .push_bind(&track.relative_path)
+                    .push_bind(&track.title)
+                    .push_bind(&track.artist)
+                    .push_bind(&track.album)
+                    .push_bind(track.track_number)
+                    .push_bind(track.duration_ms)
+                    .push_bind(track.size_bytes)
+                    .push_bind(&track.content_type)
+                    .push_bind(track.explicit)
+                    .push_bind(track.mtime_unix_ms)
+                    .push_bind(true)
+                    .push_bind(now)
+                    .push_bind(now);
+            });
+            builder.push(
+                " ON CONFLICT (relative_path) DO UPDATE SET title = EXCLUDED.title, artist = EXCLUDED.artist, album = EXCLUDED.album, track_number = EXCLUDED.track_number, duration_ms = EXCLUDED.duration_ms, size_bytes = EXCLUDED.size_bytes, content_type = EXCLUDED.content_type, explicit = EXCLUDED.explicit, mtime_unix_ms = EXCLUDED.mtime_unix_ms, available = TRUE, scanned_at = EXCLUDED.scanned_at, updated_at = EXCLUDED.updated_at",
+            );
+            builder.build().execute(&mut *tx).await?;
+        }
+
+        for chunk in unchanged.chunks(LIBRARY_SCAN_BATCH) {
+            sqlx::query(
+                "UPDATE library_tracks SET scanned_at = NOW(), available = TRUE WHERE relative_path = ANY($1)",
+            )
+            .bind(chunk)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(LibraryScanSummary {
+            added: inserts.len() as u32,
+            updated: updates.len() as u32,
+            removed: removed_paths.len() as u32,
+            total: seen.len() as u32,
+        })
+    }
+
+    pub async fn list_library_tracks(
+        &self,
+        limit: i64,
+        offset: i64,
+        query: Option<&str>,
+    ) -> Result<(Vec<LibraryTrackRow>, bool), DbError> {
+        let fetch_limit = limit.clamp(1, 500) + 1;
+        let mut rows = if let Some(needle) = query
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(escape_like_pattern)
+        {
+            let sql = format!(
+                "SELECT {LIBRARY_COLUMNS} FROM library_tracks \
+                 WHERE available = TRUE AND (title ILIKE $1 ESCAPE '\\' OR artist ILIKE $1 ESCAPE '\\' OR album ILIKE $1 ESCAPE '\\' OR relative_path ILIKE $1 ESCAPE '\\') \
+                 ORDER BY LOWER(title) ASC, LOWER(artist) ASC, relative_path ASC, id ASC \
+                 LIMIT $2 OFFSET $3"
+            );
+            sqlx::query_as::<_, LibraryTrackRow>(&sql)
+                .bind(&needle)
+                .bind(fetch_limit)
+                .bind(offset.max(0))
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            let sql = format!(
+                "SELECT {LIBRARY_COLUMNS} FROM library_tracks \
+                 WHERE available = TRUE \
+                 ORDER BY LOWER(title) ASC, LOWER(artist) ASC, relative_path ASC, id ASC \
+                 LIMIT $1 OFFSET $2"
+            );
+            sqlx::query_as::<_, LibraryTrackRow>(&sql)
+                .bind(fetch_limit)
+                .bind(offset.max(0))
+                .fetch_all(&self.pool)
+                .await?
+        };
+
+        let has_more = rows.len() as i64 == fetch_limit;
+        if has_more {
+            rows.pop();
+        }
+        Ok((rows, has_more))
+    }
+
+    pub async fn get_library_track(&self, id: Uuid) -> Result<Option<LibraryTrackRow>, DbError> {
+        let sql = format!("SELECT {LIBRARY_COLUMNS} FROM library_tracks WHERE id = $1");
+        let row = sqlx::query_as::<_, LibraryTrackRow>(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
+    pub async fn library_stats(&self) -> Result<LibraryStatsRow, DbError> {
+        let row = sqlx::query_as::<_, LibraryStatsRow>(
+            "SELECT COUNT(*)::BIGINT AS track_count, COALESCE(SUM(size_bytes), 0)::BIGINT AS total_bytes, MAX(scanned_at) AS last_scanned_at \
+             FROM library_tracks WHERE available = TRUE",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     pub async fn get_scrobble_settings(
         &self,
         user_id: Uuid,
@@ -1265,6 +1701,14 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn clear_library_tracks(&self) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM library_tracks")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Queue each record for each enabled service in one transaction. Rows
@@ -1892,6 +2336,22 @@ pub fn escape_like(input: &str) -> String {
 
 fn ordered_pair(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
     if a < b { (a, b) } else { (b, a) }
+}
+
+#[cfg(test)]
+impl Database {
+    /// A pool that never opens a connection until a query runs, for tests
+    /// that only exercise Redis-backed services.
+    pub(crate) fn test_lazy() -> Self {
+        let options: sqlx::postgres::PgConnectOptions =
+            "postgres://kopuzer:kopuzer@127.0.0.1:5432/kopuzer"
+                .parse()
+                .expect("valid dummy database URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options);
+        Self { pool }
+    }
 }
 
 #[cfg(test)]
