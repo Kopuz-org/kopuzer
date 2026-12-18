@@ -1,10 +1,12 @@
 //! Tonic gRPC service implementations for Auth, E2EE Sync, Remote Control, Jam,
-//! opt-in listening stats, Social, and the scrobble relay.
+//! shared metadata caching, opt-in listening stats, Social, the self-host
+//! library, device pairing, encrypted backups, and the scrobble relay.
 
 pub mod auth;
 pub mod backup;
 pub mod jam;
 pub mod library;
+pub mod metadata;
 pub mod pairing;
 pub mod remote;
 pub mod scrobble;
@@ -145,7 +147,7 @@ pub(crate) mod test_support {
     use crate::auth::oauth::OAuthVerifier;
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
-        BackupConfig, Config, JwtConfig, OAuthConfig, PairingConfig, PasskeyConfig,
+        BackupConfig, Config, JwtConfig, MetadataConfig, OAuthConfig, PairingConfig, PasskeyConfig,
         RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, StatsConfig,
         TelemetryConfig,
     };
@@ -203,6 +205,16 @@ pub(crate) mod test_support {
                 service_name: "kopuzer".into(),
                 prometheus_metrics_enabled: false,
                 json_logs: false,
+            },
+            metadata: MetadataConfig {
+                enabled: true,
+                lrclib_base_url: "https://lrclib.net".into(),
+                coverart_base_url: "https://coverartarchive.org".into(),
+                musicbrainz_base_url: "https://musicbrainz.org".into(),
+                user_agent: "kopuzer-test".into(),
+                http_timeout: Duration::from_secs(10),
+                positive_ttl: Duration::from_secs(3600),
+                negative_ttl: Duration::from_secs(300),
             },
             self_host: SelfHostConfig::default(),
             scrobble: ScrobbleConfig::default(),

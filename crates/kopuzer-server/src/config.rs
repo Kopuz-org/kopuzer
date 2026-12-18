@@ -24,6 +24,7 @@ pub struct Config {
     pub pairing: PairingConfig,
     pub backup: BackupConfig,
     pub telemetry: TelemetryConfig,
+    pub metadata: MetadataConfig,
     pub self_host: SelfHostConfig,
     pub scrobble: ScrobbleConfig,
 }
@@ -161,6 +162,20 @@ pub struct TelemetryConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct MetadataConfig {
+    /// When false, `MetadataService` RPCs return `FAILED_PRECONDITION` and make
+    /// no outbound requests to upstream providers.
+    pub enabled: bool,
+    pub lrclib_base_url: String,
+    pub coverart_base_url: String,
+    pub musicbrainz_base_url: String,
+    pub user_agent: String,
+    pub http_timeout: Duration,
+    pub positive_ttl: Duration,
+    pub negative_ttl: Duration,
+}
+
+#[derive(Debug, Clone)]
 pub struct ScrobbleConfig {
     /// Spawn the background delivery worker on server startup.
     pub enabled: bool,
@@ -281,6 +296,25 @@ impl Config {
                 prometheus_metrics_enabled: bool_env("PROMETHEUS_METRICS_ENABLED", otel_enabled),
                 json_logs: bool_env("LOG_JSON", false),
             },
+            metadata: MetadataConfig {
+                enabled: bool_env("METADATA_CACHE_ENABLED", true),
+                lrclib_base_url: base_url_env("LRCLIB_BASE_URL", "https://lrclib.net"),
+                coverart_base_url: base_url_env("COVERART_BASE_URL", "https://coverartarchive.org"),
+                musicbrainz_base_url: base_url_env(
+                    "MUSICBRAINZ_BASE_URL",
+                    "https://musicbrainz.org",
+                ),
+                user_agent: env_or(
+                    "METADATA_USER_AGENT",
+                    "kopuzer/0.1.0 (https://github.com/Kopuz-org/kopuzer)",
+                ),
+                http_timeout: Duration::from_secs(u64_env("METADATA_HTTP_TIMEOUT_SECS", 10)),
+                positive_ttl: Duration::from_secs(u64_env(
+                    "METADATA_POSITIVE_TTL_SECS",
+                    7 * 24 * 3600,
+                )),
+                negative_ttl: Duration::from_secs(u64_env("METADATA_NEGATIVE_TTL_SECS", 3600)),
+            },
             self_host: SelfHostConfig::from_env(),
             scrobble: ScrobbleConfig {
                 enabled: bool_env("SCROBBLE_RELAY_ENABLED", true),
@@ -299,6 +333,10 @@ impl Config {
             },
         })
     }
+}
+
+fn base_url_env(key: &str, default: &str) -> String {
+    env_or(key, default).trim_end_matches('/').to_string()
 }
 
 fn env_or(key: &str, default: &str) -> String {

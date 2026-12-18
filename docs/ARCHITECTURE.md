@@ -4,20 +4,22 @@ This document specifies the system architecture, wire contracts, security bounda
 
 ## 1. System Overview & Goals
 
-Kopuzer provides seven capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
+Kopuzer provides eight capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
 
 1. **End-to-End Encrypted State Sync (`SyncService`):** Lossless synchronization of listening logs, favorites, playlists, playlist folders, settings, and queue handoff snapshots across desktop and mobile devices, even when devices are never online simultaneously.
 2. **Anywhere Remote Control (`RemoteControlService`):** Encrypted bidirectional command relay between a user's online Kopuz daemons over any network (Wi-Fi or cellular) without NAT traversal or port forwarding.
 3. **Listen-Together Jam Rooms (`JamService`):** Real-time shared listening rooms with server-authoritative playback clocks and portable cross-backend track descriptors.
-4. **Opt-in Listening Stats and Recaps (`StatsService`):** Users who explicitly opt in can record plaintext listen metadata and fetch monthly/yearly recaps, top artists, tracks, and albums, plus expiring public share cards.
-5. **Opt-In Social Features (`SocialService`):** Friends, profile discovery, friend-only now-playing presence, encrypted playlist share links, and public Jam room discovery. Nothing is shared unless the user explicitly enables it.
-6. **Self-Host Music Library (`LibraryService`):** Optional scanning and streaming of a local music folder for NAS and home-server deployments, sharing the same accounts, devices, and sync state as the rest of Kopuzer.
-7. **Opt-in Scrobble Relay (`ScrobbleService`):** Optional server-side forwarding of plaintext listens to Last.fm and ListenBrainz with queued retries, so offline devices do not lose scrobbles and service tokens live in one place.
+4. **Shared Metadata Cache (`MetadataService`):** Server-side caching of public lyrics, cover art, and MusicBrainz recording metadata so devices share one copy and stay within upstream rate limits.
+5. **Opt-in Listening Stats and Recaps (`StatsService`):** Users who explicitly opt in can record plaintext listen metadata and fetch monthly/yearly recaps, top artists, tracks, and albums, plus expiring public share cards.
+6. **Opt-In Social Features (`SocialService`):** Friends, profile discovery, friend-only now-playing presence, encrypted playlist share links, and public Jam room discovery. Nothing is shared unless the user explicitly enables it.
+7. **Self-Host Music Library (`LibraryService`):** Optional scanning and streaming of a local music folder for NAS and home-server deployments, sharing the same accounts, devices, and sync state as the rest of Kopuzer.
+8. **Opt-in Scrobble Relay (`ScrobbleService`):** Optional server-side forwarding of plaintext listens to Last.fm and ListenBrainz with queued retries, so offline devices do not lose scrobbles and service tokens live in one place.
 
 ### Design Principles
 
 - **Stateless application replicas:** All durable state lives in PostgreSQL; all ephemeral challenges, IP rate limits, presence TTLs, and cross-replica fanout live in Redis. Any number of `kopuzer` pods can run behind a gRPC load balancer.
-- **Zero-knowledge sync and remote control:** Sync operations, snapshots, playback state summaries, and remote control commands are opaque AEAD ciphertexts (`ciphertext`, `nonce`, `key_version`). The server never sees plaintext playlists, listening history, or track titles outside explicit Jam rooms, the opt-in `StatsService` listening stats flow (`RecordListens`), and users who opt in to the scrobble relay. Sync itself stays end-to-end encrypted even when listening stats or the scrobble relay are enabled.
+- **Zero-knowledge sync and remote control:** Sync operations, snapshots, playback state summaries, and remote control commands are opaque AEAD ciphertexts (`ciphertext`, `nonce`, `key_version`). The server never sees plaintext playlists, listening history, or track titles outside explicit Jam rooms, metadata cache lookups, the opt-in `StatsService` listening stats flow (`RecordListens`), and users who opt in to the scrobble relay. Sync itself stays end-to-end encrypted even when listening stats or the scrobble relay are enabled.
+- **Shared public catalog cache:** Lyrics, cover art, and MusicBrainz metadata are public catalog data. Cached entries live in PostgreSQL and are shared by all authenticated users.
 - **Opt-in observability:** OpenTelemetry OTLP exporting and Prometheus metrics are disabled by default (`OTEL_ENABLED=false`, `PROMETHEUS_METRICS_ENABLED=false`) so minimal self-hosted deployments incur zero telemetry overhead.
 
 ## 2. High-Level Topology
@@ -31,7 +33,7 @@ flowchart LR
     Ingress --> Pod1["kopuzer Pod 1"]
     Ingress --> Pod2["kopuzer Pod N"]
 
-    Pod1 --> PG[("PostgreSQL 17\nUsers, Identities, Passkeys,\nSync Ops, Snapshots, Jam Rooms, Library Tracks")]
+    Pod1 --> PG[("PostgreSQL 17\nUsers, Identities, Passkeys,\nSync Ops, Snapshots, Jam Rooms,\nMetadata Cache, Library Tracks, Backups")]
     Pod2 --> PG
 
     Pod1 --> Redis[("Redis 7\nIP Rate Limits, Challenges,\nPresence TTLs, Pub/Sub Fanout")]
@@ -49,7 +51,7 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `MetadataService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
 | `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page), public `/recap/{token}` and `/recap/{token}.svg` share cards |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
@@ -64,6 +66,7 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `BackupService` | `UploadBackup`, `ListBackups`, `GetBackup`, `DeleteBackup` | Unary | Bearer JWT |
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
 | `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
+| `MetadataService` | `GetLyrics`, `GetCoverArt`, `GetTrackMetadata` | Unary | Bearer JWT |
 | `LibraryService` | `ListTracks`, `GetTrack`, `StreamTrack`, `Rescan`, `GetStats` | Server stream (`StreamTrack`) | Bearer JWT |
 | `PairingService` | `CreatePairingSession`, `GetPairingSession`, `CompletePairing` | Unary | Bearer JWT (session owner) |
 | `PairingService` | `SubmitNewDevice`, `FetchPairingResult` | Unary | Pairing bearer token or short code |
@@ -214,7 +217,35 @@ The portable profile (sources without credentials, themes, layout, playback and 
 
 Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `album`, `duration_ms`, and optional `source_hints` (e.g. `ytmusic`, `spotify`). Each participant's Kopuz daemon resolves tracks against its own active source (Jellyfin, Navidrome, YouTube Music, Spotify, or local files).
 
-## 8. Friends, Presence & Sharing (`SocialService`)
+## 8. Shared Metadata Cache (`MetadataService`)
+
+`MetadataService` is a shared, server-side cache in front of three public catalog providers. Every RPC requires a Bearer JWT (`AppState::authenticate`), validates that search keys are present and bounded in length (text fields at most 512 bytes, MBIDs at most 128 bytes, ISRCs at most 32 bytes), and returns `INVALID_ARGUMENT` on bad input. When `METADATA_CACHE_ENABLED=false`, RPCs return `FAILED_PRECONDITION` after authentication and make no outbound requests.
+
+### Upstream Providers
+
+| RPC | Provider | Upstream Request | Notes |
+| --- | -------- | ---------------- | ----- |
+| `GetLyrics` | LRCLIB (`LRCLIB_BASE_URL`, default `https://lrclib.net`) | `GET /api/get?track_name=...&artist_name=...&album_name=...&duration=...` | Duration is sent in seconds (`duration_ms / 1000`). `syncedLyrics` is parsed from LRC timestamps into `LyricLine` entries; `plainLyrics` populates `plain_lyrics` and is derived from synced lines when absent. Upstream 404 or empty lyrics returns `found=false`. |
+| `GetCoverArt` | Cover Art Archive (`COVERART_BASE_URL`, default `https://coverartarchive.org`) | `GET /release/{release_id}/front-{size}` | `size` defaults to `500` and accepts `250`, `500`, or `1200`. Redirects are followed (up to 10). Only `image/*` content types are accepted, with a 10 MiB body cap. When `release_id` is missing, the release is resolved through MusicBrainz recording metadata using `recording_id` (or title/artist search) and each returned release ID is tried in order. |
+| `GetTrackMetadata` | MusicBrainz (`MUSICBRAINZ_BASE_URL`, default `https://musicbrainz.org`) | `GET /ws/2/recording/{mbid}?fmt=json&inc=releases+artist-credits` or `GET /ws/2/recording?query=...&fmt=json&limit=1` | Parses title, artist credit, first release album and album artist, release IDs, duration, and ISRC. MusicBrainz requests are globally rate limited to at most 1 request per second per replica and send `METADATA_USER_AGENT` (default `kopuzer/0.1.0 (https://github.com/Kopuz-org/kopuzer)`). |
+
+All upstream HTTP calls use `METADATA_HTTP_TIMEOUT_SECS` (default `10`). Network failures, timeouts, and non-404 upstream HTTP errors return gRPC `UNAVAILABLE` and are not cached. Malformed upstream payloads, unexpected non-image cover responses, and oversized bodies return `INTERNAL` and are not cached. Upstream 404s are cached as negative entries.
+
+### Cache Storage, Keys, and TTLs
+
+Cached entries live in PostgreSQL table `metadata_cache` (`cache_key TEXT PRIMARY KEY`, `kind`, `payload BYTEA`, `content_type`, `provider`, `source_url`, `found`, `fetched_at`, `expires_at`) and are shared across all users. Payloads are self-contained encoded protobuf messages; cover rows also store the image content type. Fresh rows with `expires_at > NOW()` are served with `from_cache=true`, including negative entries (`found=false`, `from_cache=true`). Expired rows are ignored and deleted on read; when `METADATA_ENABLED` is on, an hourly task also deletes every expired row so keys that are never requested again do not accumulate.
+
+Cache keys are namespaced by kind and normalized (trimmed, case-folded, whitespace-collapsed) query:
+
+| Kind | Key format |
+| ---- | ---------- |
+| Lyrics | `lyrics:<sha256(length-prefixed normalized title, artist, album, duration_ms, recording_id)>` |
+| Cover art | `cover:<release_id>:<size>`, or `cover:recording:<recording_id>:<size>` / `cover:search:<sha256>:<size>` when no release ID is supplied |
+| Track metadata | `meta:<recording_id>`, `meta:isrc:<isrc>`, or `meta:search:<sha256 of normalized title/artist>` |
+
+`METADATA_POSITIVE_TTL_SECS` (default `604800`, 7 days) applies to found results and `METADATA_NEGATIVE_TTL_SECS` (default `3600`, 1 hour) applies to negative markers. Writes use `INSERT ... ON CONFLICT DO UPDATE`, so concurrent misses for the same key are safe: duplicate upstream fetches may occur (single-flight coalescing is not implemented), but each row is replaced atomically with a complete payload and readers never observe partial data.
+
+## 9. Friends, Presence & Sharing (`SocialService`)
 
 ### Privacy Defaults
 
@@ -250,7 +281,7 @@ All three privacy booleans live in `social_privacy_settings` and default to `fal
 | `SOCIAL_NOW_PLAYING_TTL_SECS` | `600` | Maximum age of a now-playing row before `GetNowPlaying` reports `found = false` |
 | `PLAYLIST_SHARE_TTL_SECS` | `7776000` (90 days) | Default playlist share lifetime when `expires_in_secs = 0` |
 
-## 9. Self-Host Music Library (`LibraryService`)
+## 10. Self-Host Music Library (`LibraryService`)
 
 Self-host mode turns a Kopuzer instance into a small personal music server for people running it on a NAS or home server: point it at a folder, and every authenticated Kopuz device can browse and stream it from anywhere. Accounts, devices, tokens, remote control, and E2EE sync are shared with the rest of the instance.
 
@@ -288,7 +319,7 @@ Self-host mode turns a Kopuzer instance into a small personal music server for p
 - Stored relative paths are validated to contain only normal components; before streaming, the path is joined to the canonical root, canonicalized, and checked with `starts_with(canonical_root)`, which blocks `..` traversal and symlinks that point outside the root.
 - Mount the music folder read-only in containers (`:ro`); Kopuzer only reads it. Self-host mode is per replica or shared volume, unlike the database-backed sync state.
 
-## 10. Opt-in Listening Stats and Recaps (`StatsService`)
+## 11. Opt-in Listening Stats and Recaps (`StatsService`)
 
 Listening stats are strictly opt-in and off by default because sync is otherwise end-to-end encrypted. Only `RecordListens` carries plaintext listen metadata (`source`, `track_key`, `title`, `artist`, `album`, `duration_ms`, `played_at`, optional ids); all other sync namespaces remain opaque AEAD ciphertexts.
 
@@ -299,7 +330,7 @@ Listening stats are strictly opt-in and off by default because sync is otherwise
 - **Shares:** `CreateRecapShare` freezes the computed recap as JSONB in `recap_shares` under a random 32-byte base64url token and returns `url_path = "/recap/{token}"` with `expires_at_unix_ms`. Links expire after `RECAP_SHARE_TTL_SECS` (default 30 days, minimum 60 seconds); later listens never mutate an existing snapshot. `DeleteRecapShare` removes only the caller's own share. A user may hold at most 50 unexpired recap shares (`RESOURCE_EXHAUSTED` past that); creating a share also deletes that user's expired ones.
 - **Public HTTP:** `GET /recap/{token}` returns an HTML page with a summary and an inline SVG card; `GET /recap/{token}.svg` returns the card as `image/svg+xml`. Both are unauthenticated, return 404 when a token is missing or expired, send `Cache-Control: no-store`, escape all untrusted text, use no external scripts, and never expose the user's email.
 
-## 11. Opt-in Scrobble Relay (`ScrobbleService`)
+## 12. Opt-in Scrobble Relay (`ScrobbleService`)
 
 Devices can submit listens to the hub once and let the server forward them to Last.fm and ListenBrainz with retries. This is opt-in per user and is the one place where listen metadata is stored in plaintext.
 
@@ -324,9 +355,9 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 - **Backoff:** exponential delay starting at `SCROBBLE_RETRY_BASE_SECS` (default 30) for attempt 1, doubling per attempt, capped at `SCROBBLE_RETRY_MAX_SECS` (default 6 hours). After `SCROBBLE_MAX_ATTEMPTS` (default 8) the row becomes `failed`. Delivery failures set `last_error` and keep status `pending` until the next attempt; disabled settings or disabled services fail the row immediately. Worker interval is `SCROBBLE_WORKER_INTERVAL_SECS` (default 15) and batch size is `SCROBBLE_BATCH_SIZE` (default 50).
 - **Configuration:** `LASTFM_API_KEY` and `LASTFM_API_SECRET` supply the hub's Last.fm application credentials. `LASTFM_BASE_URL` and `LISTENBRAINZ_BASE_URL` can point at test doubles.
 
-## 12. Data Model & Redis Keyspace
+## 13. Data Model & Redis Keyspace
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000001_encrypted_backups.sql`, `migrations/20261218000003_self_host_library.sql`, `migrations/20261218000006_scrobble_relay.sql`, `migrations/20261218000007_listening_stats.sql`, `migrations/20261218000008_social.sql`)
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000001_encrypted_backups.sql`, `migrations/20261218000003_self_host_library.sql`, `migrations/20261218000005_metadata_cache.sql`, `migrations/20261218000006_scrobble_relay.sql`, `migrations/20261218000007_listening_stats.sql`, `migrations/20261218000008_social.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -337,8 +368,9 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `refresh_tokens` | `id UUID` | Unique `token_hash`, index `user_id` | Rotating SHA-256 refresh tokens bound to device |
 | `sync_ops` | `server_seq BIGSERIAL` | Unique `(user_id, device_id, client_seq)`, index `(user_id, server_seq)` | Append-only E2EE op-log |
 | `sync_snapshots` | `(user_id, kind)` | Upsert per kind | Latest E2EE checkpoint / queue handoff blob |
-| `encrypted_backups` | `id UUID` | Indexes `(user_id, device_id, created_at DESC)` and `(user_id, created_at DESC)` | Retention-capped E2EE full library/settings backups per device |
 | `jam_rooms` | `id UUID` | Unique `invite_code`, partial public index on `is_public = TRUE` | Persistent Jam room metadata, `is_public` flag, and JSONB playback/queue state |
+| `metadata_cache` | `cache_key TEXT` | Index `expires_at` | Shared lyrics, cover art, and MusicBrainz cache with positive/negative TTLs |
+| `encrypted_backups` | `id UUID` | Indexes `(user_id, device_id, created_at DESC)` and `(user_id, created_at DESC)` | Retention-capped E2EE full library/settings backups per device |
 | `library_tracks` | `id UUID` | Unique `relative_path`, indexes `(available, title)` and `(available, artist)` | Self-host music index (metadata, path, size, mtime, availability, scan timestamps) |
 | `listening_stats_settings` | `user_id UUID` | FK `users(id)` cascade | Opt-in flag and update timestamp for listening stats |
 | `listen_events` | `id BIGSERIAL` | Unique `(user_id, client_id) WHERE client_id <> ''`, index `(user_id, played_at)` | Plaintext listen metadata stored only after opt-in |
@@ -368,7 +400,7 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
 
-## 13. Observability & Telemetry (Default OFF)
+## 14. Observability & Telemetry (Default OFF)
 
 Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METRICS_ENABLED` (default mirrors `OTEL_ENABLED`):
 
@@ -386,7 +418,7 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 
-## 14. Deployment & Operations
+## 15. Deployment & Operations
 
 - **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`.
 - **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources). Self-host mode is documented with a commented read-only music volume example and `SELF_HOST_*` environment variables.

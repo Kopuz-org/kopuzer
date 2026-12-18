@@ -7,6 +7,7 @@ use kopuzer_proto::v1::auth_service_server::AuthServiceServer;
 use kopuzer_proto::v1::backup_service_server::BackupServiceServer;
 use kopuzer_proto::v1::jam_service_server::JamServiceServer;
 use kopuzer_proto::v1::library_service_server::LibraryServiceServer;
+use kopuzer_proto::v1::metadata_service_server::MetadataServiceServer;
 use kopuzer_proto::v1::pairing_service_server::PairingServiceServer;
 use kopuzer_proto::v1::remote_control_service_server::RemoteControlServiceServer;
 use kopuzer_proto::v1::scrobble_service_server::ScrobbleServiceServer;
@@ -24,6 +25,7 @@ use kopuzer_server::grpc::auth::AuthGrpc;
 use kopuzer_server::grpc::backup::BackupGrpc;
 use kopuzer_server::grpc::jam::JamGrpc;
 use kopuzer_server::grpc::library::LibraryGrpc;
+use kopuzer_server::grpc::metadata::MetadataGrpc;
 use kopuzer_server::grpc::pairing::PairingGrpc;
 use kopuzer_server::grpc::remote::RemoteGrpc;
 use kopuzer_server::grpc::scrobble::ScrobbleGrpc;
@@ -45,6 +47,7 @@ async fn main() -> Result<()> {
         http = %config.http_addr,
         otel_enabled = config.telemetry.otel_enabled,
         passkeys_enabled = config.passkey.enabled,
+        metadata_enabled = config.metadata.enabled,
         self_host_enabled = config.self_host.enabled(),
         rate_limit_attempts = config.rate_limit.max_login_attempts,
         rate_limit_cooldown_secs = config.rate_limit.cooldown_secs,
@@ -72,6 +75,23 @@ async fn main() -> Result<()> {
         metrics,
         library,
     };
+    let metadata_grpc =
+        MetadataGrpc::new(state.clone()).context("failed to build metadata HTTP client")?;
+    if config.metadata.enabled {
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                match db.purge_expired_metadata_cache().await {
+                    Ok(0) => {}
+                    Ok(purged) => tracing::info!(purged, "purged expired metadata cache rows"),
+                    Err(error) => tracing::warn!(%error, "metadata cache purge failed"),
+                }
+            }
+        });
+    }
 
     if state.library.is_configured() {
         if config.self_host.scan_on_startup {
@@ -161,6 +181,9 @@ async fn main() -> Result<()> {
         .set_serving::<JamServiceServer<JamGrpc>>()
         .await;
     health_reporter
+        .set_serving::<MetadataServiceServer<MetadataGrpc>>()
+        .await;
+    health_reporter
         .set_serving::<StatsServiceServer<StatsGrpc>>()
         .await;
     health_reporter
@@ -194,6 +217,7 @@ async fn main() -> Result<()> {
             state.clone(),
         )))
         .add_service(JamServiceServer::new(JamGrpc::new(state.clone())))
+        .add_service(MetadataServiceServer::new(metadata_grpc))
         .add_service(StatsServiceServer::new(StatsGrpc::new(state.clone())))
         .add_service(SocialServiceServer::new(SocialGrpc::new(state.clone())))
         .add_service(LibraryServiceServer::new(LibraryGrpc::new(state.clone())))

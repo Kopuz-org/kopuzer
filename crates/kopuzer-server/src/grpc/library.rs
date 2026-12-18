@@ -412,7 +412,7 @@ mod tests {
     use crate::auth::oauth::OAuthVerifier;
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
-        BackupConfig, Config, JwtConfig, OAuthConfig, PairingConfig, PasskeyConfig,
+        BackupConfig, Config, JwtConfig, MetadataConfig, OAuthConfig, PairingConfig, PasskeyConfig,
         RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, StatsConfig,
         TelemetryConfig,
     };
@@ -531,6 +531,16 @@ mod tests {
                 max_bytes: 64 * 1024 * 1024,
                 max_per_device: 5,
                 max_per_user: 20,
+            },
+            metadata: MetadataConfig {
+                enabled: false,
+                lrclib_base_url: "https://lrclib.net".into(),
+                coverart_base_url: "https://coverartarchive.org".into(),
+                musicbrainz_base_url: "https://musicbrainz.org".into(),
+                user_agent: "kopuzer-test".into(),
+                http_timeout: Duration::from_secs(10),
+                positive_ttl: Duration::from_secs(3600),
+                negative_ttl: Duration::from_secs(300),
             },
             scrobble: ScrobbleConfig::default(),
         });
