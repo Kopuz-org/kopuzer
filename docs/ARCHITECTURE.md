@@ -4,16 +4,17 @@ This document specifies the system architecture, wire contracts, security bounda
 
 ## 1. System Overview & Goals
 
-Kopuzer provides eight capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
+Kopuzer provides nine capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
 
 1. **End-to-End Encrypted State Sync (`SyncService`):** Lossless synchronization of listening logs, favorites, playlists, playlist folders, settings, and queue handoff snapshots across desktop and mobile devices, even when devices are never online simultaneously.
 2. **Anywhere Remote Control (`RemoteControlService`):** Encrypted bidirectional command relay between a user's online Kopuz daemons over any network (Wi-Fi or cellular) without NAT traversal or port forwarding.
 3. **Listen-Together Jam Rooms (`JamService`):** Real-time shared listening rooms with server-authoritative playback clocks and portable cross-backend track descriptors.
-4. **Shared Metadata Cache (`MetadataService`):** Server-side caching of public lyrics, cover art, and MusicBrainz recording metadata so devices share one copy and stay within upstream rate limits.
-5. **Opt-in Listening Stats and Recaps (`StatsService`):** Users who explicitly opt in can record plaintext listen metadata and fetch monthly/yearly recaps, top artists, tracks, and albums, plus expiring public share cards.
-6. **Opt-In Social Features (`SocialService`):** Friends, profile discovery, friend-only now-playing presence, encrypted playlist share links, and public Jam room discovery. Nothing is shared unless the user explicitly enables it.
-7. **Self-Host Music Library (`LibraryService`):** Optional scanning and streaming of a local music folder for NAS and home-server deployments, sharing the same accounts, devices, and sync state as the rest of Kopuzer.
-8. **Opt-in Scrobble Relay (`ScrobbleService`):** Optional server-side forwarding of plaintext listens to Last.fm and ListenBrainz with queued retries, so offline devices do not lose scrobbles and service tokens live in one place.
+4. **Music Locker (`LockerService`):** Per-user private uploads of audio files stored in S3/MinIO (or a local filesystem backend for development) and streamed to any of the user's devices with range requests, content-hash deduplication, and per-user quotas.
+5. **Shared Metadata Cache (`MetadataService`):** Server-side caching of public lyrics, cover art, and MusicBrainz recording metadata so devices share one copy and stay within upstream rate limits.
+6. **Opt-in Listening Stats and Recaps (`StatsService`):** Users who explicitly opt in can record plaintext listen metadata and fetch monthly/yearly recaps, top artists, tracks, and albums, plus expiring public share cards.
+7. **Opt-In Social Features (`SocialService`):** Friends, profile discovery, friend-only now-playing presence, encrypted playlist share links, and public Jam room discovery. Nothing is shared unless the user explicitly enables it.
+8. **Self-Host Music Library (`LibraryService`):** Optional scanning and streaming of a local music folder for NAS and home-server deployments, sharing the same accounts, devices, and sync state as the rest of Kopuzer.
+9. **Opt-in Scrobble Relay (`ScrobbleService`):** Optional server-side forwarding of plaintext listens to Last.fm and ListenBrainz with queued retries, so offline devices do not lose scrobbles and service tokens live in one place.
 
 ### Design Principles
 
@@ -39,6 +40,9 @@ flowchart LR
     Pod1 --> Redis[("Redis 7\nIP Rate Limits, Challenges,\nPresence TTLs, Pub/Sub Fanout")]
     Pod2 --> Redis
 
+    Pod1 --> S3[("S3 / MinIO or Local Disk\nMusic Locker Blobs")]
+    Pod2 --> S3
+
     Pod1 -.->|OTLP gRPC (default OFF)| OTel["OTel Collector -> Tempo"]
     Prom["Prometheus (default OFF)"] -.->|/metrics :8080| Pod1
     Grafana["Grafana"] -.-> Prom
@@ -51,7 +55,7 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `MetadataService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LockerService`, `MetadataService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
 | `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page), public `/recap/{token}` and `/recap/{token}.svg` share cards |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
@@ -66,6 +70,7 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `BackupService` | `UploadBackup`, `ListBackups`, `GetBackup`, `DeleteBackup` | Unary | Bearer JWT |
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
 | `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
+| `LockerService` | `UploadTrack`, `ListTracks`, `GetTrack`, `DeleteTrack`, `StreamTrack`, `GetUsage` | Client stream (`UploadTrack`), server stream (`StreamTrack`) | Bearer JWT |
 | `MetadataService` | `GetLyrics`, `GetCoverArt`, `GetTrackMetadata` | Unary | Bearer JWT |
 | `LibraryService` | `ListTracks`, `GetTrack`, `StreamTrack`, `Rescan`, `GetStats` | Server stream (`StreamTrack`) | Bearer JWT |
 | `PairingService` | `CreatePairingSession`, `GetPairingSession`, `CompletePairing` | Unary | Bearer JWT (session owner) |
@@ -217,7 +222,79 @@ The portable profile (sources without credentials, themes, layout, playback and 
 
 Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `album`, `duration_ms`, and optional `source_hints` (e.g. `ytmusic`, `spotify`). Each participant's Kopuz daemon resolves tracks against its own active source (Jellyfin, Navidrome, YouTube Music, Spotify, or local files).
 
-## 8. Shared Metadata Cache (`MetadataService`)
+## 8. Music Locker (`LockerService`)
+
+Kopuz sees the locker as one more music source next to Jellyfin, Subsonic, and the rest. Every RPC requires a Bearer JWT; tracks are private to the user who uploaded them and another user receives `NOT_FOUND` for foreign track IDs.
+
+### Upload and Validation
+
+- `UploadTrack` is a client stream. The first message must be `UploadTrackMeta`, followed by raw `chunk` messages. Metadata appearing again mid-stream is rejected.
+- The server writes chunks to a temp file under `LOCKER_TMP_DIR` while computing a streaming SHA-256. Temp files are removed on success and on any error.
+- `LOCKER_MAX_TRACK_BYTES` (default `512 MiB`) caps the received size. Declared `size_bytes`, when non-zero, must match the received size; declared `sha256`, when present, must match the computed digest. Mismatches return `INVALID_ARGUMENT`.
+- `filename`, `title`, `artist`, `album`, and `content_type` have length and control-character validation. `content_type` is required to be an `audio/*` type; when empty it is inferred from the extension (`.flac`, `.mp3`, `.m4a`/`.mp4`, `.ogg`, `.opus`, `.wav`, `.aac`). An empty title defaults to the filename stem.
+
+### Storage Backends and Configuration
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `LOCKER_STORAGE_BACKEND` | `local` | `local` filesystem or `s3` (S3/MinIO) |
+| `LOCKER_DATA_DIR` | `./data/locker` | Local blob root |
+| `LOCKER_TMP_DIR` | `<LOCKER_DATA_DIR>/tmp` | Upload staging directory |
+| `LOCKER_MAX_TRACK_BYTES` | `536870912` (512 MiB) | Per-track upload limit, must be > 0 |
+| `LOCKER_QUOTA_BYTES` | `10737418240` (10 GiB) | Per-user quota, must be > 0 |
+| `LOCKER_S3_ENDPOINT` | required for `s3` | S3/MinIO endpoint URL |
+| `LOCKER_S3_BUCKET` | required for `s3` | Bucket name |
+| `LOCKER_S3_REGION` | `us-east-1` | SigV4 signing region |
+| `LOCKER_S3_ACCESS_KEY` | required for `s3` | Access key ID |
+| `LOCKER_S3_SECRET_KEY` | required for `s3` | Secret access key |
+| `LOCKER_S3_PATH_STYLE` | `true` | Path-style requests (recommended for MinIO) |
+
+Configuration is validated at startup: `s3` requires endpoint, bucket, access key, and secret key, and limits must be positive. The S3 backend sends SigV4-signed `PUT`, `GET`, `DELETE`, and `HEAD` requests (with `x-amz-content-sha256` payload hashes and signed `Range` headers) using `reqwest`. Object keys are sharded as `blobs/<first two hash chars>/<sha256>` and validated against path traversal.
+
+### Deduplication, Ref Counting, and Quota
+
+- `locker_blobs` is a global table keyed by SHA-256 storing `object_key`, `size_bytes`, and `ref_count`. `locker_tracks.blob_hash` references it.
+- Uploading bytes whose blob already exists reuses the stored object and increments `ref_count` instead of writing a second object. A user may upload the same bytes again under different metadata; that creates another track row sharing the blob.
+- Deleting a track decrements `ref_count`. When it reaches zero the blob row is deleted and the stored object is removed before that transaction commits, while the blob row is still locked. A concurrent upload of the same bytes waits on that row, sees it gone, and writes the object again, so a late delete can never remove an object a newer track depends on. A failed object delete is logged and only leaks storage.
+- Per-user usage is the sum of the sizes of distinct blobs referenced by that user's tracks. The quota check runs inside the upload transaction under a per-user advisory lock (`pg_advisory_xact_lock`), so concurrent uploads cannot exceed the quota. Re-uploading a blob the user already references adds no quota. Exceeding the quota returns `RESOURCE_EXHAUSTED`.
+- `GetUsage` returns `used_bytes`, `quota_bytes`, and `track_count`.
+
+### Listing and Streaming
+
+- `ListTracks` returns tracks newest first with a deterministic `(created_at DESC, id DESC)` order. `limit` defaults to `100` and is capped at `500`; `page_token` is an opaque base64 keyset cursor encoding the last track's timestamp and ID. Invalid tokens return `INVALID_ARGUMENT`.
+- `StreamTrack` serves `STREAM_QUALITY_UNSPECIFIED` and `STREAM_QUALITY_ORIGINAL` as the stored bytes with `transcoded = false`. The Opus and AAC qualities are transcoded on demand and served with `transcoded = true`, the output `content_type`, and the transcoded `total_size`.
+- Byte ranges are supported via `offset` and `length` (`length = 0` streams to the end). `offset > size` returns `OUT_OF_RANGE`, while `offset == size` yields an empty stream. For transcoded qualities the range applies to the transcoded bytes. Chunks are emitted at most 64 KiB each with `content_type`, absolute `offset`, and `total_size`.
+
+### Server-Side Transcoding and Local Cache
+
+- Transcoding is performed with `ffmpeg` into a local cache under `TRANSCODE_CACHE_DIR` (default `<LOCKER_DATA_DIR>/transcodes`). Transcodes are never written to the locker blob store. Cache entries depend only on the source blob hash and quality, so users with identical blobs share entries.
+- Quality mapping:
+
+| Quality | Codec | Bitrate | Container | `content_type` | Extension |
+| ------- | ----- | ------- | --------- | -------------- | --------- |
+| `STREAM_QUALITY_OPUS_64` | `libopus` | `64k` | `ogg` | `audio/ogg` | `ogg` |
+| `STREAM_QUALITY_OPUS_96` | `libopus` | `96k` | `ogg` | `audio/ogg` | `ogg` |
+| `STREAM_QUALITY_OPUS_128` | `libopus` | `128k` | `ogg` | `audio/ogg` | `ogg` |
+| `STREAM_QUALITY_AAC_128` | `aac` | `128k` | `adts` | `audio/aac` | `aac` |
+| `STREAM_QUALITY_AAC_192` | `aac` | `192k` | `adts` | `audio/aac` | `aac` |
+
+- ffmpeg is invoked as `ffmpeg -vn -map 0:a:0 -c:a <codec> -b:a <k>k -f <container> <output>` against a temporary source file streamed to disk. The output is written to a temporary file in the cache directory and atomically renamed into place.
+- Cache metadata lives in the `transcode_cache` table keyed by `(blob_hash, quality)` and stores the relative `object_key` (`transcodes/<hash>/<quality>.<ext>`), `size_bytes`, `content_type`, and access timestamps. Cache hits verify that the file still exists and matches the recorded size, then update `last_accessed_at`.
+- Concurrent misses for the same `(blob_hash, quality)` serialize on a PostgreSQL transaction-scoped advisory lock (`pg_advisory_xact_lock`), so only one ffmpeg run executes while the others read the resulting cache entry. Temporary input and output files are removed on every error path.
+- After inserting an entry, least recently accessed entries are evicted in the same transaction until the total cached size is at most `TRANSCODE_CACHE_MAX_BYTES`; evicted files are removed best-effort after commit.
+- Deleting the last track that references a blob removes its blob row, which cascades `transcode_cache` rows, and the server removes the corresponding cache files.
+- Errors: `TRANSCODE_ENABLED=false` returns `FAILED_PRECONDITION` (`transcoding is disabled`). A missing or failing ffmpeg returns `FAILED_PRECONDITION` or `INTERNAL` with the spawn error or an stderr snippet. Timeouts return `INTERNAL`.
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `TRANSCODE_ENABLED` | `true` | Enable on-demand transcoding |
+| `FFMPEG_PATH` | `ffmpeg` | ffmpeg executable path |
+| `TRANSCODE_CACHE_DIR` | `<LOCKER_DATA_DIR>/transcodes` | Local transcode cache root |
+| `TRANSCODE_CACHE_MAX_BYTES` | `10737418240` (10 GiB) | Cache size cap, must be > 0 |
+| `TRANSCODE_TIMEOUT_SECS` | `120` | Per-transcode timeout, minimum 1 |
+| `TRANSCODE_MAX_CONCURRENT` | `2` | ffmpeg jobs run at once; more wait. Each job holds one DB connection while it runs, minimum 1 |
+
+## 9. Shared Metadata Cache (`MetadataService`)
 
 `MetadataService` is a shared, server-side cache in front of three public catalog providers. Every RPC requires a Bearer JWT (`AppState::authenticate`), validates that search keys are present and bounded in length (text fields at most 512 bytes, MBIDs at most 128 bytes, ISRCs at most 32 bytes), and returns `INVALID_ARGUMENT` on bad input. When `METADATA_CACHE_ENABLED=false`, RPCs return `FAILED_PRECONDITION` after authentication and make no outbound requests.
 
@@ -245,7 +322,7 @@ Cache keys are namespaced by kind and normalized (trimmed, case-folded, whitespa
 
 `METADATA_POSITIVE_TTL_SECS` (default `604800`, 7 days) applies to found results and `METADATA_NEGATIVE_TTL_SECS` (default `3600`, 1 hour) applies to negative markers. Writes use `INSERT ... ON CONFLICT DO UPDATE`, so concurrent misses for the same key are safe: duplicate upstream fetches may occur (single-flight coalescing is not implemented), but each row is replaced atomically with a complete payload and readers never observe partial data.
 
-## 9. Friends, Presence & Sharing (`SocialService`)
+## 10. Friends, Presence & Sharing (`SocialService`)
 
 ### Privacy Defaults
 
@@ -281,7 +358,7 @@ All three privacy booleans live in `social_privacy_settings` and default to `fal
 | `SOCIAL_NOW_PLAYING_TTL_SECS` | `600` | Maximum age of a now-playing row before `GetNowPlaying` reports `found = false` |
 | `PLAYLIST_SHARE_TTL_SECS` | `7776000` (90 days) | Default playlist share lifetime when `expires_in_secs = 0` |
 
-## 10. Self-Host Music Library (`LibraryService`)
+## 11. Self-Host Music Library (`LibraryService`)
 
 Self-host mode turns a Kopuzer instance into a small personal music server for people running it on a NAS or home server: point it at a folder, and every authenticated Kopuz device can browse and stream it from anywhere. Accounts, devices, tokens, remote control, and E2EE sync are shared with the rest of the instance.
 
@@ -319,7 +396,7 @@ Self-host mode turns a Kopuzer instance into a small personal music server for p
 - Stored relative paths are validated to contain only normal components; before streaming, the path is joined to the canonical root, canonicalized, and checked with `starts_with(canonical_root)`, which blocks `..` traversal and symlinks that point outside the root.
 - Mount the music folder read-only in containers (`:ro`); Kopuzer only reads it. Self-host mode is per replica or shared volume, unlike the database-backed sync state.
 
-## 11. Opt-in Listening Stats and Recaps (`StatsService`)
+## 12. Opt-in Listening Stats and Recaps (`StatsService`)
 
 Listening stats are strictly opt-in and off by default because sync is otherwise end-to-end encrypted. Only `RecordListens` carries plaintext listen metadata (`source`, `track_key`, `title`, `artist`, `album`, `duration_ms`, `played_at`, optional ids); all other sync namespaces remain opaque AEAD ciphertexts.
 
@@ -330,7 +407,7 @@ Listening stats are strictly opt-in and off by default because sync is otherwise
 - **Shares:** `CreateRecapShare` freezes the computed recap as JSONB in `recap_shares` under a random 32-byte base64url token and returns `url_path = "/recap/{token}"` with `expires_at_unix_ms`. Links expire after `RECAP_SHARE_TTL_SECS` (default 30 days, minimum 60 seconds); later listens never mutate an existing snapshot. `DeleteRecapShare` removes only the caller's own share. A user may hold at most 50 unexpired recap shares (`RESOURCE_EXHAUSTED` past that); creating a share also deletes that user's expired ones.
 - **Public HTTP:** `GET /recap/{token}` returns an HTML page with a summary and an inline SVG card; `GET /recap/{token}.svg` returns the card as `image/svg+xml`. Both are unauthenticated, return 404 when a token is missing or expired, send `Cache-Control: no-store`, escape all untrusted text, use no external scripts, and never expose the user's email.
 
-## 12. Opt-in Scrobble Relay (`ScrobbleService`)
+## 13. Opt-in Scrobble Relay (`ScrobbleService`)
 
 Devices can submit listens to the hub once and let the server forward them to Last.fm and ListenBrainz with retries. This is opt-in per user and is the one place where listen metadata is stored in plaintext.
 
@@ -355,9 +432,9 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 - **Backoff:** exponential delay starting at `SCROBBLE_RETRY_BASE_SECS` (default 30) for attempt 1, doubling per attempt, capped at `SCROBBLE_RETRY_MAX_SECS` (default 6 hours). After `SCROBBLE_MAX_ATTEMPTS` (default 8) the row becomes `failed`. Delivery failures set `last_error` and keep status `pending` until the next attempt; disabled settings or disabled services fail the row immediately. Worker interval is `SCROBBLE_WORKER_INTERVAL_SECS` (default 15) and batch size is `SCROBBLE_BATCH_SIZE` (default 50).
 - **Configuration:** `LASTFM_API_KEY` and `LASTFM_API_SECRET` supply the hub's Last.fm application credentials. `LASTFM_BASE_URL` and `LISTENBRAINZ_BASE_URL` can point at test doubles.
 
-## 13. Data Model & Redis Keyspace
+## 14. Data Model & Redis Keyspace
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000001_encrypted_backups.sql`, `migrations/20261218000003_self_host_library.sql`, `migrations/20261218000005_metadata_cache.sql`, `migrations/20261218000006_scrobble_relay.sql`, `migrations/20261218000007_listening_stats.sql`, `migrations/20261218000008_social.sql`)
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000001_encrypted_backups.sql`, `migrations/20261218000002_music_locker.sql`, `migrations/20261218000003_self_host_library.sql`, `migrations/20261218000005_metadata_cache.sql`, `migrations/20261218000006_scrobble_relay.sql`, `migrations/20261218000007_listening_stats.sql`, `migrations/20261218000008_social.sql`, and `migrations/20261218000009_transcode_cache.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -369,6 +446,9 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `sync_ops` | `server_seq BIGSERIAL` | Unique `(user_id, device_id, client_seq)`, index `(user_id, server_seq)` | Append-only E2EE op-log |
 | `sync_snapshots` | `(user_id, kind)` | Upsert per kind | Latest E2EE checkpoint / queue handoff blob |
 | `jam_rooms` | `id UUID` | Unique `invite_code`, partial public index on `is_public = TRUE` | Persistent Jam room metadata, `is_public` flag, and JSONB playback/queue state |
+| `locker_blobs` | `hash TEXT` | Unique object per hash, `ref_count` | Global content-addressed locker blob metadata |
+| `locker_tracks` | `id UUID` | Index `(user_id, created_at DESC, id DESC)`, index `blob_hash` | Per-user music locker tracks referencing `locker_blobs` |
+| `transcode_cache` | `(blob_hash, quality)` | FK to `locker_blobs(hash)` with `ON DELETE CASCADE`, index `last_accessed_at` | Local transcoded output metadata keyed by source blob and stream quality |
 | `metadata_cache` | `cache_key TEXT` | Index `expires_at` | Shared lyrics, cover art, and MusicBrainz cache with positive/negative TTLs |
 | `encrypted_backups` | `id UUID` | Indexes `(user_id, device_id, created_at DESC)` and `(user_id, created_at DESC)` | Retention-capped E2EE full library/settings backups per device |
 | `library_tracks` | `id UUID` | Unique `relative_path`, indexes `(available, title)` and `(available, artist)` | Self-host music index (metadata, path, size, mtime, availability, scan timestamps) |
@@ -400,7 +480,7 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
 
-## 14. Observability & Telemetry (Default OFF)
+## 15. Observability & Telemetry (Default OFF)
 
 Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METRICS_ENABLED` (default mirrors `OTEL_ENABLED`):
 
@@ -411,6 +491,11 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_auth_failures_total`
   - `kopuzer_rate_limit_blocks_total`
   - `kopuzer_sync_ops_pushed_total`
+  - `kopuzer_locker_uploads_total`
+  - `kopuzer_locker_bytes_uploaded_total`
+  - `kopuzer_transcode_cache_hits_total`
+  - `kopuzer_transcode_cache_misses_total`
+  - `kopuzer_transcode_errors_total`
   - `kopuzer_pairing_sessions_created_total`
   - `kopuzer_pairing_sessions_completed_total`
   - `kopuzer_backups_uploaded_total`
@@ -418,10 +503,10 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 
-## 15. Deployment & Operations
+## 16. Deployment & Operations
 
-- **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`.
-- **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources). Self-host mode is documented with a commented read-only music volume example and `SELF_HOST_*` environment variables.
+- **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`. The runtime image installs `ffmpeg` so locker transcoding works out of the box.
+- **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources). The music locker uses a local volume by default; S3/MinIO is optional and enabled with `LOCKER_STORAGE_BACKEND=s3` plus the `LOCKER_S3_*` variables. The transcode cache shares the locker volume and is configured with the `TRANSCODE_*` variables. Self-host mode is documented with a commented read-only music volume example and `SELF_HOST_*` environment variables.
 - **Kubernetes Helm Chart (`charts/kopuzer`):** Non-root `readOnlyRootFilesystem` pods, separate gRPC (`appProtocol: grpc`) and HTTP Ingress support, `existingSecret` support for Vault/ExternalSecrets, `/healthz` + `/readyz` probes, optional HPA, optional Prometheus Operator `ServiceMonitor`, and `config.selfHost` values rendered into the ConfigMap.
 - **Graceful shutdown:** Handles `SIGINT` and `SIGTERM`, draining both Tonic gRPC and Axum HTTP servers and flushing any active OpenTelemetry span batch before process exit.
 - **Recap share TTL:** `RECAP_SHARE_TTL_SECS` controls public recap link lifetime (default `2592000` = 30 days, clamped to at least 60 seconds).

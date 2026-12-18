@@ -1706,6 +1706,7 @@ mod tests {
                 rp_origin: "http://localhost".into(),
                 rp_name: "Kopuz".into(),
             },
+            locker: crate::config::LockerConfig::for_test(),
             stats: StatsConfig {
                 recap_share_ttl_secs: 3600,
             },
@@ -1752,12 +1753,15 @@ mod tests {
         let library = Arc::new(
             SelfHostLibrary::from_config(&config.self_host).expect("test self-host library"),
         );
+        let locker = crate::locker::Locker::new(db.clone(), &config.locker, Arc::clone(&metrics))
+            .expect("locker service");
         let state = AppState {
             config: Arc::new(config),
             db,
             redis,
             oauth,
             passkeys,
+            locker,
             metrics,
             library,
         };

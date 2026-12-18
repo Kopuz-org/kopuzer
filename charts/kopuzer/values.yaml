@@ -91,6 +91,18 @@ config:
     rpId: kopuz.example.com
     rpOrigin: https://auth.kopuz.example.com
     rpName: Kopuz
+  locker:
+    # Local storage uses an emptyDir volume per pod; set backend=s3 with S3/MinIO secrets for shared storage across replicas.
+    backend: local
+    dataDir: /var/lib/kopuzer/locker
+    tmpDir: /var/lib/kopuzer/locker/tmp
+    maxTrackBytes: 536870912
+    quotaBytes: 10737418240
+    s3:
+      endpoint: ""
+      bucket: ""
+      region: us-east-1
+      pathStyle: true
   telemetry:
     # OpenTelemetry is OFF by default; enable to export OTLP traces/metrics to Grafana/Tempo/Prometheus.
     otelEnabled: false
@@ -120,6 +132,9 @@ secrets:
     applePrivateKeyPem: ""
     facebookAppId: ""
     facebookAppSecret: ""
+  locker:
+    s3AccessKey: ""
+    s3SecretKey: ""
 
 serviceMonitor:
   enabled: false

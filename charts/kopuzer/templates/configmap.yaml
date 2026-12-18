@@ -18,6 +18,15 @@ data:
   WEBAUTHN_RP_ID: {{ .Values.config.passkeys.rpId | quote }}
   WEBAUTHN_RP_ORIGIN: {{ .Values.config.passkeys.rpOrigin | quote }}
   WEBAUTHN_RP_NAME: {{ .Values.config.passkeys.rpName | quote }}
+  LOCKER_STORAGE_BACKEND: {{ .Values.config.locker.backend | quote }}
+  LOCKER_DATA_DIR: {{ .Values.config.locker.dataDir | quote }}
+  LOCKER_TMP_DIR: {{ .Values.config.locker.tmpDir | quote }}
+  LOCKER_MAX_TRACK_BYTES: {{ .Values.config.locker.maxTrackBytes | quote }}
+  LOCKER_QUOTA_BYTES: {{ .Values.config.locker.quotaBytes | quote }}
+  LOCKER_S3_ENDPOINT: {{ .Values.config.locker.s3.endpoint | quote }}
+  LOCKER_S3_BUCKET: {{ .Values.config.locker.s3.bucket | quote }}
+  LOCKER_S3_REGION: {{ .Values.config.locker.s3.region | quote }}
+  LOCKER_S3_PATH_STYLE: {{ .Values.config.locker.s3.pathStyle | quote }}
   OTEL_ENABLED: {{ .Values.config.telemetry.otelEnabled | quote }}
   OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.config.telemetry.otlpEndpoint | quote }}
   OTEL_SERVICE_NAME: {{ .Values.config.telemetry.serviceName | quote }}

@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 /// Smallest periodic rescan interval accepted when one is configured. Larger
 /// values are used as given; `0` disables the periodic task.
@@ -19,6 +19,7 @@ pub struct Config {
     pub rate_limit: RateLimitConfig,
     pub oauth: OAuthConfig,
     pub passkey: PasskeyConfig,
+    pub locker: LockerConfig,
     pub stats: StatsConfig,
     pub social: SocialConfig,
     pub pairing: PairingConfig,
@@ -123,6 +124,197 @@ pub struct PasskeyConfig {
     pub rp_id: String,
     pub rp_origin: String,
     pub rp_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockerStorageBackend {
+    Local,
+    S3,
+}
+
+#[derive(Debug, Clone)]
+pub struct LockerS3Config {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub path_style: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LockerConfig {
+    pub backend: LockerStorageBackend,
+    pub data_dir: PathBuf,
+    pub tmp_dir: PathBuf,
+    pub max_track_bytes: u64,
+    pub quota_bytes: u64,
+    pub s3: Option<LockerS3Config>,
+    pub transcode: TranscodeConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscodeConfig {
+    pub enabled: bool,
+    pub ffmpeg_path: String,
+    pub cache_dir: PathBuf,
+    pub cache_max_bytes: u64,
+    pub timeout: Duration,
+    /// ffmpeg jobs allowed at once. Each job also holds one database
+    /// connection for its whole run, so this bounds both CPU and pool use.
+    pub max_concurrent: usize,
+}
+
+impl TranscodeConfig {
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>, data_dir: &Path) -> Result<Self> {
+        let enabled = bool_lookup(&lookup, "TRANSCODE_ENABLED", true);
+        let ffmpeg_path = lookup("FFMPEG_PATH")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "ffmpeg".to_string());
+        let cache_dir = lookup("TRANSCODE_CACHE_DIR")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("transcodes"));
+        let cache_max_bytes = parse_u64_lookup(
+            &lookup,
+            "TRANSCODE_CACHE_MAX_BYTES",
+            10 * 1024 * 1024 * 1024,
+        )?;
+        if cache_max_bytes == 0 {
+            bail!("TRANSCODE_CACHE_MAX_BYTES must be greater than 0");
+        }
+        let timeout_secs = parse_u64_lookup(&lookup, "TRANSCODE_TIMEOUT_SECS", 120)?;
+        if timeout_secs < 1 {
+            bail!("TRANSCODE_TIMEOUT_SECS must be at least 1");
+        }
+        let max_concurrent = parse_u64_lookup(&lookup, "TRANSCODE_MAX_CONCURRENT", 2)?;
+        if max_concurrent < 1 {
+            bail!("TRANSCODE_MAX_CONCURRENT must be at least 1");
+        }
+        Ok(Self {
+            enabled,
+            ffmpeg_path,
+            cache_dir,
+            cache_max_bytes,
+            timeout: Duration::from_secs(timeout_secs),
+            max_concurrent: usize::try_from(max_concurrent).unwrap_or(usize::MAX),
+        })
+    }
+}
+
+impl LockerConfig {
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let backend = match lookup("LOCKER_STORAGE_BACKEND")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .as_deref()
+            .unwrap_or("local")
+        {
+            "local" | "filesystem" | "fs" => LockerStorageBackend::Local,
+            "s3" | "minio" => LockerStorageBackend::S3,
+            other => bail!("invalid LOCKER_STORAGE_BACKEND '{other}' (expected local or s3)"),
+        };
+
+        let data_dir = PathBuf::from(
+            lookup("LOCKER_DATA_DIR")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "./data/locker".to_string()),
+        );
+        let tmp_dir = lookup("LOCKER_TMP_DIR")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("tmp"));
+
+        let quota_bytes = parse_u64_lookup(&lookup, "LOCKER_QUOTA_BYTES", 10 * 1024 * 1024 * 1024)?;
+        if quota_bytes == 0 {
+            bail!("LOCKER_QUOTA_BYTES must be greater than 0");
+        }
+        let max_track_bytes =
+            parse_u64_lookup(&lookup, "LOCKER_MAX_TRACK_BYTES", 512 * 1024 * 1024)?;
+        if max_track_bytes == 0 {
+            bail!("LOCKER_MAX_TRACK_BYTES must be greater than 0");
+        }
+
+        let s3 = match backend {
+            LockerStorageBackend::Local => None,
+            LockerStorageBackend::S3 => {
+                let required = |key: &str| -> Result<String> {
+                    lookup(key)
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .with_context(|| {
+                            format!("{key} is required when LOCKER_STORAGE_BACKEND=s3")
+                        })
+                };
+                let endpoint = required("LOCKER_S3_ENDPOINT")?;
+                let parsed = url::Url::parse(&endpoint)
+                    .with_context(|| format!("invalid LOCKER_S3_ENDPOINT '{endpoint}'"))?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    bail!("LOCKER_S3_ENDPOINT must use http or https");
+                }
+                let bucket = required("LOCKER_S3_BUCKET")?;
+                if bucket.contains('/') {
+                    bail!("LOCKER_S3_BUCKET must not contain '/'");
+                }
+                Some(LockerS3Config {
+                    endpoint: endpoint.trim_end_matches('/').to_string(),
+                    bucket,
+                    region: lookup("LOCKER_S3_REGION")
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| "us-east-1".to_string()),
+                    access_key: required("LOCKER_S3_ACCESS_KEY")?,
+                    secret_key: required("LOCKER_S3_SECRET_KEY")?,
+                    path_style: bool_lookup(&lookup, "LOCKER_S3_PATH_STYLE", true),
+                })
+            }
+        };
+
+        let transcode = TranscodeConfig::from_lookup(&lookup, &data_dir)?;
+
+        Ok(Self {
+            backend,
+            data_dir,
+            tmp_dir,
+            max_track_bytes,
+            quota_bytes,
+            s3,
+            transcode,
+        })
+    }
+}
+
+#[cfg(test)]
+impl LockerConfig {
+    pub(crate) fn for_test() -> Self {
+        let data_dir =
+            std::env::temp_dir().join(format!("kopuzer-locker-test-{}", uuid::Uuid::new_v4()));
+        let cache_dir = data_dir.join("transcodes");
+        Self {
+            backend: LockerStorageBackend::Local,
+            tmp_dir: data_dir.join("tmp"),
+            data_dir,
+            max_track_bytes: 512 * 1024 * 1024,
+            quota_bytes: 10 * 1024 * 1024 * 1024,
+            s3: None,
+            transcode: TranscodeConfig {
+                enabled: true,
+                ffmpeg_path: "ffmpeg".to_string(),
+                cache_dir,
+                cache_max_bytes: 10 * 1024 * 1024 * 1024,
+                timeout: Duration::from_secs(120),
+                max_concurrent: 2,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -274,6 +466,7 @@ impl Config {
                 rp_origin: env_or("WEBAUTHN_RP_ORIGIN", "http://localhost:8080"),
                 rp_name: env_or("WEBAUTHN_RP_NAME", "Kopuz"),
             },
+            locker: LockerConfig::from_env()?,
             stats: StatsConfig {
                 recap_share_ttl_secs: u64_env("RECAP_SHARE_TTL_SECS", 30 * 24 * 3600).max(60),
             },
@@ -398,4 +591,129 @@ fn i64_env(key: &str, default: i64) -> i64 {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default)
+}
+
+fn parse_u64_lookup(
+    lookup: &impl Fn(&str) -> Option<String>,
+    key: &str,
+    default: u64,
+) -> Result<u64> {
+    match lookup(key)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => raw
+            .parse::<u64>()
+            .with_context(|| format!("invalid {key} '{raw}' (expected a non-negative integer)")),
+        None => Ok(default),
+    }
+}
+
+fn bool_lookup(lookup: &impl Fn(&str) -> Option<String>, key: &str, default: bool) -> bool {
+    match lookup(key) {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        None => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn locker_from(pairs: &[(&str, &str)]) -> Result<LockerConfig> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        LockerConfig::from_lookup(|key| map.get(key).cloned())
+    }
+
+    #[test]
+    fn locker_defaults_are_local_with_sane_limits() {
+        let cfg = locker_from(&[]).unwrap();
+        assert_eq!(cfg.backend, LockerStorageBackend::Local);
+        assert_eq!(cfg.data_dir, PathBuf::from("./data/locker"));
+        assert_eq!(cfg.tmp_dir, PathBuf::from("./data/locker/tmp"));
+        assert_eq!(cfg.quota_bytes, 10 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.max_track_bytes, 512 * 1024 * 1024);
+        assert!(cfg.s3.is_none());
+        assert!(cfg.transcode.enabled);
+        assert_eq!(cfg.transcode.ffmpeg_path, "ffmpeg");
+        assert_eq!(
+            cfg.transcode.cache_dir,
+            PathBuf::from("./data/locker/transcodes")
+        );
+        assert_eq!(cfg.transcode.cache_max_bytes, 10 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.transcode.timeout, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn transcode_config_parses_overrides_and_validates_limits() {
+        let cfg = locker_from(&[
+            ("LOCKER_DATA_DIR", "/srv/locker"),
+            ("TRANSCODE_ENABLED", "false"),
+            ("FFMPEG_PATH", "/usr/local/bin/ffmpeg"),
+            ("TRANSCODE_CACHE_MAX_BYTES", "12345"),
+            ("TRANSCODE_TIMEOUT_SECS", "5"),
+        ])
+        .unwrap();
+        assert!(!cfg.transcode.enabled);
+        assert_eq!(cfg.transcode.ffmpeg_path, "/usr/local/bin/ffmpeg");
+        assert_eq!(
+            cfg.transcode.cache_dir,
+            PathBuf::from("/srv/locker/transcodes")
+        );
+        assert_eq!(cfg.transcode.cache_max_bytes, 12345);
+        assert_eq!(cfg.transcode.timeout, Duration::from_secs(5));
+
+        let cfg = locker_from(&[("TRANSCODE_CACHE_DIR", "/var/cache/kopuzer")]).unwrap();
+        assert_eq!(cfg.transcode.cache_dir, PathBuf::from("/var/cache/kopuzer"));
+
+        assert!(locker_from(&[("TRANSCODE_CACHE_MAX_BYTES", "0")]).is_err());
+        assert!(locker_from(&[("TRANSCODE_CACHE_MAX_BYTES", "lots")]).is_err());
+        assert!(locker_from(&[("TRANSCODE_TIMEOUT_SECS", "0")]).is_err());
+        assert!(locker_from(&[("TRANSCODE_TIMEOUT_SECS", "nope")]).is_err());
+    }
+
+    #[test]
+    fn locker_rejects_zero_or_invalid_limits() {
+        assert!(locker_from(&[("LOCKER_QUOTA_BYTES", "0")]).is_err());
+        assert!(locker_from(&[("LOCKER_MAX_TRACK_BYTES", "0")]).is_err());
+        assert!(locker_from(&[("LOCKER_QUOTA_BYTES", "lots")]).is_err());
+    }
+
+    #[test]
+    fn locker_s3_requires_endpoint_bucket_and_keys() {
+        assert!(locker_from(&[("LOCKER_STORAGE_BACKEND", "s3")]).is_err());
+        let cfg = locker_from(&[
+            ("LOCKER_STORAGE_BACKEND", "s3"),
+            ("LOCKER_S3_ENDPOINT", "http://minio:9000/"),
+            ("LOCKER_S3_BUCKET", "kopuzer"),
+            ("LOCKER_S3_ACCESS_KEY", "key"),
+            ("LOCKER_S3_SECRET_KEY", "secret"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.backend, LockerStorageBackend::S3);
+        let s3 = cfg.s3.unwrap();
+        assert_eq!(s3.endpoint, "http://minio:9000");
+        assert_eq!(s3.region, "us-east-1");
+        assert!(s3.path_style);
+        assert!(locker_from(&[("LOCKER_STORAGE_BACKEND", "gcs")]).is_err());
+    }
+
+    #[test]
+    fn locker_tmp_dir_defaults_inside_custom_data_dir() {
+        let cfg = locker_from(&[("LOCKER_DATA_DIR", "/var/lib/kopuzer/locker")]).unwrap();
+        assert_eq!(cfg.tmp_dir, PathBuf::from("/var/lib/kopuzer/locker/tmp"));
+        let cfg = locker_from(&[
+            ("LOCKER_DATA_DIR", "/var/lib/kopuzer/locker"),
+            ("LOCKER_TMP_DIR", "/tmp/kopuzer"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.tmp_dir, PathBuf::from("/tmp/kopuzer"));
+    }
 }

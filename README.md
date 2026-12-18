@@ -1,6 +1,6 @@
 # Kopuzer
 
-Central Protobuf + gRPC hub for [Kopuz](https://github.com/Kopuz-org/kopuz): end-to-end encrypted cross-device sync, anywhere remote control (phone <-> desktop), Listen-Together Jam rooms, a shared catalog metadata cache, opt-in social features, and an opt-in Last.fm / ListenBrainz scrobble relay.
+Central Protobuf + gRPC hub for [Kopuz](https://github.com/Kopuz-org/kopuz): end-to-end encrypted cross-device sync, anywhere remote control (phone <-> desktop), Listen-Together Jam rooms, a personal music locker, a shared catalog metadata cache, opt-in social features, and an opt-in Last.fm / ListenBrainz scrobble relay.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural specification (wire contracts, auth & OAuth email-linking invariants, Redis rate limiter, E2EE sync model, Jam clock sync, schema, and telemetry).
 
@@ -21,6 +21,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural spec
 - **Encrypted Full Backups (`BackupService`):** E2EE full library database and settings backups restored on a new install, with a configurable size cap (`BACKUP_MAX_BYTES`) and per-device retention (`BACKUP_MAX_PER_DEVICE`) and a per-user cap (`BACKUP_MAX_PER_USER`).
 - **Anywhere Remote Control (`RemoteControlService`):** Bidirectional device tunnels + Redis Pub/Sub relay so devices can control each other across any network with E2EE payloads.
 - **Listen-Together Jam Rooms (`JamService`):** Short invite codes, server-authoritative clock sync (`JamClockPing`/`JamClockPong`), portable cross-backend track descriptors, collaborative or host-controlled playback policies, and optional public room discovery for authenticated users.
+- **Music Locker (`LockerService`):** Per-user private uploads streamed from S3/MinIO or a local filesystem backend (for development and tests), with streaming SHA-256 validation, content-addressed dedup and ref counting, per-user quotas, keyset pagination, and range streaming. On-demand transcoding to Opus or AAC with a bounded local cache lets mobile clients avoid pulling large lossless files. Kopuz treats it as one more music source next to Jellyfin, Subsonic, and the rest.
 - **Shared Metadata Cache (`MetadataService`):** PostgreSQL-backed cache shared by all users for LRCLIB lyrics, Cover Art Archive front covers, and MusicBrainz recording metadata, with configurable positive/negative TTLs, MusicBrainz rate limiting, and clean upstream error reporting.
 - **Opt-in Listening Stats and Recaps (`StatsService`):** Off by default because sync is E2EE; when enabled, records validated and deduplicated listens, computes monthly/yearly totals and top artists/tracks/albums in the caller's UTC offset, and creates expiring public recap cards at `/recap/{token}` (HTML + inline SVG) and `/recap/{token}.svg`.
 - **Friends, Privacy & Sharing (`SocialService`):** Opt-in profile discovery and friend requests, friend-only now-playing presence with a configurable TTL, end-to-end encrypted playlist shares behind public `/s/playlists/{token}` handoff links, and public Jam room listing. Every privacy setting defaults to off.
@@ -35,6 +36,8 @@ cp .env.example .env
 # Edit JWT_SECRET and optional OAuth credentials in .env
 docker compose up -d
 ```
+
+The music locker defaults to a local Docker volume. To use S3 or MinIO instead, set `LOCKER_STORAGE_BACKEND=s3` and the `LOCKER_S3_*` endpoint, bucket, and credentials in `.env` (see `.env.example`). The container image includes `ffmpeg` and transcoding is enabled by default; tune it with `TRANSCODE_ENABLED`, `FFMPEG_PATH`, `TRANSCODE_CACHE_DIR`, `TRANSCODE_CACHE_MAX_BYTES`, and `TRANSCODE_TIMEOUT_SECS`.
 
 To include Grafana, Prometheus, Tempo, and the OpenTelemetry Collector locally:
 

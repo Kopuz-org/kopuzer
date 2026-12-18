@@ -33,6 +33,11 @@ pub struct Metrics {
     pub auth_failures_total: IntCounter,
     pub rate_limit_blocks_total: IntCounter,
     pub sync_ops_pushed_total: IntCounter,
+    pub locker_uploads_total: IntCounter,
+    pub locker_bytes_uploaded_total: IntCounter,
+    pub transcode_cache_hits_total: IntCounter,
+    pub transcode_cache_misses_total: IntCounter,
+    pub transcode_errors_total: IntCounter,
     pub pairing_sessions_created_total: IntCounter,
     pub pairing_sessions_completed_total: IntCounter,
     pub backups_uploaded_total: IntCounter,
@@ -81,6 +86,26 @@ impl Metrics {
             "kopuzer_active_device_tunnels",
             "Currently connected remote-control device streams",
         )?;
+        let locker_uploads_total = IntCounter::new(
+            "kopuzer_locker_uploads_total",
+            "Total music locker tracks committed",
+        )?;
+        let locker_bytes_uploaded_total = IntCounter::new(
+            "kopuzer_locker_bytes_uploaded_total",
+            "Total bytes received by music locker uploads",
+        )?;
+        let transcode_cache_hits_total = IntCounter::new(
+            "kopuzer_transcode_cache_hits_total",
+            "Total music locker transcode requests served from the local cache",
+        )?;
+        let transcode_cache_misses_total = IntCounter::new(
+            "kopuzer_transcode_cache_misses_total",
+            "Total music locker transcode requests that required running ffmpeg",
+        )?;
+        let transcode_errors_total = IntCounter::new(
+            "kopuzer_transcode_errors_total",
+            "Total failed music locker transcode attempts",
+        )?;
         let active_jam_members = IntGauge::new(
             "kopuzer_active_jam_members",
             "Currently connected Jam room listeners",
@@ -90,6 +115,11 @@ impl Metrics {
         registry.register(Box::new(auth_failures_total.clone()))?;
         registry.register(Box::new(rate_limit_blocks_total.clone()))?;
         registry.register(Box::new(sync_ops_pushed_total.clone()))?;
+        registry.register(Box::new(locker_uploads_total.clone()))?;
+        registry.register(Box::new(locker_bytes_uploaded_total.clone()))?;
+        registry.register(Box::new(transcode_cache_hits_total.clone()))?;
+        registry.register(Box::new(transcode_cache_misses_total.clone()))?;
+        registry.register(Box::new(transcode_errors_total.clone()))?;
         registry.register(Box::new(pairing_sessions_created_total.clone()))?;
         registry.register(Box::new(pairing_sessions_completed_total.clone()))?;
         registry.register(Box::new(backups_uploaded_total.clone()))?;
@@ -103,6 +133,11 @@ impl Metrics {
             auth_failures_total,
             rate_limit_blocks_total,
             sync_ops_pushed_total,
+            locker_uploads_total,
+            locker_bytes_uploaded_total,
+            transcode_cache_hits_total,
+            transcode_cache_misses_total,
+            transcode_errors_total,
             pairing_sessions_created_total,
             pairing_sessions_completed_total,
             backups_uploaded_total,

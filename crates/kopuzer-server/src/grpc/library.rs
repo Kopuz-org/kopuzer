@@ -505,6 +505,7 @@ mod tests {
                 rp_origin: "http://localhost:8080".into(),
                 rp_name: "Kopuz".into(),
             },
+            locker: crate::config::LockerConfig::for_test(),
             telemetry: TelemetryConfig {
                 otel_enabled: false,
                 otlp_endpoint: String::new(),
@@ -548,12 +549,15 @@ mod tests {
         let oauth = OAuthVerifier::new(OAuthConfig::default()).expect("oauth verifier");
         let passkeys = PasskeyService::new(&config.passkey).expect("passkey service");
         let metrics = Arc::new(Metrics::new().expect("metrics"));
+        let locker = crate::locker::Locker::new(db.clone(), &config.locker, Arc::clone(&metrics))
+            .expect("locker service");
         AppState {
             config,
             db: db.clone(),
             redis,
             oauth,
             passkeys,
+            locker,
             metrics,
             library,
         }

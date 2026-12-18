@@ -7,6 +7,7 @@ use kopuzer_proto::v1::auth_service_server::AuthServiceServer;
 use kopuzer_proto::v1::backup_service_server::BackupServiceServer;
 use kopuzer_proto::v1::jam_service_server::JamServiceServer;
 use kopuzer_proto::v1::library_service_server::LibraryServiceServer;
+use kopuzer_proto::v1::locker_service_server::LockerServiceServer;
 use kopuzer_proto::v1::metadata_service_server::MetadataServiceServer;
 use kopuzer_proto::v1::pairing_service_server::PairingServiceServer;
 use kopuzer_proto::v1::remote_control_service_server::RemoteControlServiceServer;
@@ -25,6 +26,7 @@ use kopuzer_server::grpc::auth::AuthGrpc;
 use kopuzer_server::grpc::backup::BackupGrpc;
 use kopuzer_server::grpc::jam::JamGrpc;
 use kopuzer_server::grpc::library::LibraryGrpc;
+use kopuzer_server::grpc::locker::LockerGrpc;
 use kopuzer_server::grpc::metadata::MetadataGrpc;
 use kopuzer_server::grpc::pairing::PairingGrpc;
 use kopuzer_server::grpc::remote::RemoteGrpc;
@@ -32,6 +34,7 @@ use kopuzer_server::grpc::scrobble::ScrobbleGrpc;
 use kopuzer_server::grpc::social::SocialGrpc;
 use kopuzer_server::grpc::stats::StatsGrpc;
 use kopuzer_server::grpc::sync::SyncGrpc;
+use kopuzer_server::locker::Locker;
 use kopuzer_server::redis_store::RedisStore;
 use kopuzer_server::scrobble::ScrobbleRelay;
 use kopuzer_server::self_host::SelfHostLibrary;
@@ -64,6 +67,7 @@ async fn main() -> Result<()> {
     let oauth = OAuthVerifier::new(config.oauth.clone())?;
     let passkeys = PasskeyService::new(&config.passkey)?;
     let metrics = Arc::new(Metrics::new()?);
+    let locker = Locker::new(db.clone(), &config.locker, Arc::clone(&metrics))?;
     let library = Arc::new(SelfHostLibrary::from_config(&config.self_host)?);
 
     let state = AppState {
@@ -72,6 +76,7 @@ async fn main() -> Result<()> {
         redis,
         oauth,
         passkeys,
+        locker,
         metrics,
         library,
     };
@@ -181,6 +186,9 @@ async fn main() -> Result<()> {
         .set_serving::<JamServiceServer<JamGrpc>>()
         .await;
     health_reporter
+        .set_serving::<LockerServiceServer<LockerGrpc>>()
+        .await;
+    health_reporter
         .set_serving::<MetadataServiceServer<MetadataGrpc>>()
         .await;
     health_reporter
@@ -217,6 +225,7 @@ async fn main() -> Result<()> {
             state.clone(),
         )))
         .add_service(JamServiceServer::new(JamGrpc::new(state.clone())))
+        .add_service(LockerServiceServer::new(LockerGrpc::new(state.clone())))
         .add_service(MetadataServiceServer::new(metadata_grpc))
         .add_service(StatsServiceServer::new(StatsGrpc::new(state.clone())))
         .add_service(SocialServiceServer::new(SocialGrpc::new(state.clone())))
