@@ -6,6 +6,7 @@ pub mod family;
 pub mod jam;
 pub mod locker;
 pub mod remote;
+pub mod scrobble;
 pub mod sync;
 
 use std::sync::Arc;

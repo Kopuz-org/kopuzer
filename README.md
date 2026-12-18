@@ -1,6 +1,6 @@
 # Kopuzer
 
-Central Protobuf + gRPC hub for [Kopuz](https://github.com/Kopuz-org/kopuz): end-to-end encrypted cross-device sync, anywhere remote control (phone <-> desktop), Listen-Together Jam rooms, a personal music locker, and family household accounts.
+Central Protobuf + gRPC hub for [Kopuz](https://github.com/Kopuz-org/kopuz): end-to-end encrypted cross-device sync, anywhere remote control (phone <-> desktop), Listen-Together Jam rooms, a personal music locker, family household accounts, and an opt-in Last.fm / ListenBrainz scrobble relay.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural specification (wire contracts, auth & OAuth email-linking invariants, Redis rate limiter, E2EE sync model, Jam clock sync, schema, and telemetry).
 
@@ -19,7 +19,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural spec
 - **E2EE Op-Log Sync (`SyncService`):** Append-only encrypted deltas deduplicated by `(device_id, client_seq)`, live `WatchOps` stream via Redis Pub/Sub, and encrypted snapshots for compaction or queue handoff.
 - **Anywhere Remote Control (`RemoteControlService`):** Bidirectional device tunnels + Redis Pub/Sub relay so devices can control each other across any network with E2EE payloads.
 - **Listen-Together Jam Rooms (`JamService`):** Short invite codes, server-authoritative clock sync (`JamClockPing`/`JamClockPong`), portable cross-backend track descriptors, and collaborative or host-controlled playback policies.
-- **Music Locker (`LockerService`):** Per-user private uploads streamed from S3/MinIO or a local filesystem backend (for development and tests), with streaming SHA-256 validation, content-addressed dedup and ref counting, per-user quotas, keyset pagination, and range streaming. Kopuz treats it as one more music source next to Jellyfin, Subsonic, and the rest.
+- **Music Locker (`LockerService`):** Per-user private uploads streamed from S3/MinIO or a local filesystem backend (for development and tests), with streaming SHA-256 validation, content-addressed dedup and ref counting, per-user quotas, keyset pagination, and range streaming. On-demand transcoding to Opus or AAC with a bounded local cache lets mobile clients avoid pulling large lossless files. Kopuz treats it as one more music source next to Jellyfin, Subsonic, and the rest.
+- **Opt-in Scrobble Relay (`ScrobbleService`):** Per-user opt-in queue that forwards plaintext listens to Last.fm and ListenBrainz from the hub with deduplication, masked credential storage, exponential retry backoff, and owner-only queue inspection and retry.
 - **Family & Household Accounts (`FamilyService`):** Shared household libraries on top of the locker or self-host mode, with separate member accounts and isolated E2EE favorites/history, family profile overrides, owner/adult/child roles, single-use invites with configurable member limits and TTL, opt-in locker sharing, and parental controls for explicit tracks and allowed UTC hours.
 - **Observability (Default OFF):** OpenTelemetry OTLP trace exporter (`OTEL_ENABLED=false` by default) and Prometheus `/metrics` endpoint ready for Grafana, Tempo, and Prometheus.
 
@@ -31,7 +32,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-The music locker defaults to a local Docker volume. To use S3 or MinIO instead, set `LOCKER_STORAGE_BACKEND=s3` and the `LOCKER_S3_*` endpoint, bucket, and credentials in `.env` (see `.env.example`).
+The music locker defaults to a local Docker volume. To use S3 or MinIO instead, set `LOCKER_STORAGE_BACKEND=s3` and the `LOCKER_S3_*` endpoint, bucket, and credentials in `.env` (see `.env.example`). The container image includes `ffmpeg` and transcoding is enabled by default; tune it with `TRANSCODE_ENABLED`, `FFMPEG_PATH`, `TRANSCODE_CACHE_DIR`, `TRANSCODE_CACHE_MAX_BYTES`, and `TRANSCODE_TIMEOUT_SECS`.
 
 To include Grafana, Prometheus, Tempo, and the OpenTelemetry Collector locally:
 

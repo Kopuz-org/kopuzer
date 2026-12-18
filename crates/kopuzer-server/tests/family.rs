@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Timelike;
 use futures_util::{StreamExt, stream};
@@ -7,7 +8,7 @@ use kopuzer_proto::v1::{
     FamilyRole, SetParentalControlsRequest, StreamFamilyTrackRequest, StreamQuality,
     UpdateMemberRequest, UploadTrackMeta,
 };
-use kopuzer_server::config::{FamilyConfig, LockerConfig, LockerStorageBackend};
+use kopuzer_server::config::{FamilyConfig, LockerConfig, LockerStorageBackend, TranscodeConfig};
 use kopuzer_server::db::Database;
 use kopuzer_server::family::FamilyService;
 use kopuzer_server::locker::Locker;
@@ -53,6 +54,14 @@ async fn setup_with(max_members: u32, invite_ttl_secs: u64) -> Option<TestEnv> {
     let root = std::env::temp_dir().join(format!("kopuzer-family-it-{}", Uuid::new_v4()));
     let data_dir = root.join("data");
     let tmp_dir = root.join("tmp");
+    let transcode = TranscodeConfig {
+        enabled: true,
+        ffmpeg_path: "ffmpeg".to_string(),
+        cache_dir: data_dir.join("transcodes"),
+        cache_max_bytes: 256 * 1024 * 1024,
+        timeout: Duration::from_secs(30),
+        max_concurrent: 2,
+    };
     let locker_config = LockerConfig {
         backend: LockerStorageBackend::Local,
         data_dir,
@@ -60,6 +69,7 @@ async fn setup_with(max_members: u32, invite_ttl_secs: u64) -> Option<TestEnv> {
         max_track_bytes: 1024 * 1024,
         quota_bytes: 10 * 1024 * 1024,
         s3: None,
+        transcode,
     };
     let metrics = Arc::new(Metrics::new().expect("metrics"));
     let locker = Locker::new(db.clone(), &locker_config, metrics).expect("locker");
@@ -88,6 +98,40 @@ fn unique_bytes(len: usize) -> Vec<u8> {
     (0..len)
         .map(|i| seed[i % seed.len()] ^ (i as u8).wrapping_mul(31))
         .collect()
+}
+
+/// Builds a small, valid mono 16-bit PCM WAV used to exercise transcoding.
+fn wav_pcm() -> Vec<u8> {
+    let seed = *Uuid::new_v4().as_bytes();
+    let sample_rate: u32 = 16_000;
+    let channels: u16 = 1;
+    let bits_per_sample: u16 = 16;
+    let samples: u32 = 8_000 + u32::from(seed[2]) * 4;
+    let data_len = samples * u32::from(channels) * u32::from(bits_per_sample / 8);
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    let block_align = channels * (bits_per_sample / 8);
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    let frequency = 220.0 + f32::from(seed[0]) * 3.0;
+    let phase = f32::from(seed[1]) / 255.0 * std::f32::consts::TAU;
+    for i in 0..samples {
+        let t = i as f32 / sample_rate as f32;
+        let sample = ((t * frequency * std::f32::consts::TAU + phase).sin() * 12_000.0) as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
 }
 
 async fn upload(
@@ -818,8 +862,8 @@ async fn family_streams_own_and_shared_tracks_with_ranges() {
     let other = env.user().await;
     env.family.create_family(owner, "Home").await.unwrap();
     let adult = add_member(&env, &env.family, owner, FamilyRole::Adult, "Adult").await;
-    let data = unique_bytes(1500);
-    let track = upload(&env.locker, owner, "shared.flac", &data, false).await;
+    let data = wav_pcm();
+    let track = upload(&env.locker, owner, "shared.wav", &data, false).await;
 
     // Unshared: even a family member gets NOT_FOUND through the family API.
     assert_eq!(
@@ -901,22 +945,18 @@ async fn family_streams_own_and_shared_tracks_with_ranges() {
         .code(),
         Code::OutOfRange
     );
-    assert_eq!(
-        env.family
-            .stream_family_track(
-                adult,
-                StreamFamilyTrackRequest {
-                    track_id: track.id.clone(),
-                    quality: StreamQuality::Opus128 as i32,
-                    ..Default::default()
-                },
-            )
-            .await
-            .err()
-            .unwrap()
-            .code(),
-        Code::Unimplemented
-    );
+    let transcoded = collect_family_stream(
+        &env.family,
+        adult,
+        StreamFamilyTrackRequest {
+            track_id: track.id.clone(),
+            quality: StreamQuality::Opus128 as i32,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(transcoded.starts_with(b"OggS"));
     // Non-member cannot stream a shared track.
     assert_eq!(
         collect_family_stream(

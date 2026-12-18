@@ -11,7 +11,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Locker, Family)
+      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Locker, Family, Scrobble)
       - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks)
     volumes:
       - locker_data:/var/lib/kopuzer/locker
@@ -55,6 +55,26 @@ services:
       # Family / household accounts
       FAMILY_MAX_MEMBERS: ${FAMILY_MAX_MEMBERS:-12}
       FAMILY_INVITE_TTL_SECS: ${FAMILY_INVITE_TTL_SECS:-86400}
+
+      # Transcoding: ffmpeg is installed in the image; cache shares the locker volume
+      TRANSCODE_ENABLED: ${TRANSCODE_ENABLED:-true}
+      FFMPEG_PATH: ${FFMPEG_PATH:-ffmpeg}
+      TRANSCODE_CACHE_DIR: ${TRANSCODE_CACHE_DIR:-/var/lib/kopuzer/locker/transcodes}
+      TRANSCODE_CACHE_MAX_BYTES: ${TRANSCODE_CACHE_MAX_BYTES:-10737418240}
+      TRANSCODE_TIMEOUT_SECS: ${TRANSCODE_TIMEOUT_SECS:-120}
+      TRANSCODE_MAX_CONCURRENT: ${TRANSCODE_MAX_CONCURRENT:-2}
+
+      # Opt-in scrobble relay (plaintext listen metadata only for enabled users)
+      SCROBBLE_RELAY_ENABLED: ${SCROBBLE_RELAY_ENABLED:-true}
+      LASTFM_API_KEY: ${LASTFM_API_KEY:-}
+      LASTFM_API_SECRET: ${LASTFM_API_SECRET:-}
+      LASTFM_BASE_URL: ${LASTFM_BASE_URL:-https://ws.audioscrobbler.com/2.0/}
+      LISTENBRAINZ_BASE_URL: ${LISTENBRAINZ_BASE_URL:-https://api.listenbrainz.org/1/submit-listens}
+      SCROBBLE_RETRY_BASE_SECS: ${SCROBBLE_RETRY_BASE_SECS:-30}
+      SCROBBLE_RETRY_MAX_SECS: ${SCROBBLE_RETRY_MAX_SECS:-21600}
+      SCROBBLE_MAX_ATTEMPTS: ${SCROBBLE_MAX_ATTEMPTS:-8}
+      SCROBBLE_WORKER_INTERVAL_SECS: ${SCROBBLE_WORKER_INTERVAL_SECS:-15}
+      SCROBBLE_BATCH_SIZE: ${SCROBBLE_BATCH_SIZE:-50}
       # Telemetry (default OFF; enable with OTEL_ENABLED=true and `--profile telemetry`)
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
