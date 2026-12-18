@@ -771,7 +771,7 @@ impl Database {
                     ciphertext = EXCLUDED.ciphertext,
                     nonce = EXCLUDED.nonce,
                     key_version = EXCLUDED.key_version,
-                    updated_at = NOW()
+                    updated_at = GREATEST(NOW(), sync_snapshots.updated_at + INTERVAL '1 millisecond')
                 RETURNING user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at
                 "#,
             )
@@ -1098,6 +1098,34 @@ pub(crate) mod tests {
         assert_eq!(second.ciphertext, vec![9]);
         let stored = db.get_snapshot(user, "profile").await.unwrap().unwrap();
         assert_eq!(stored.ciphertext, vec![9]);
+    }
+
+    #[tokio::test]
+    async fn unconditional_write_invalidates_a_held_timestamp() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let first = db
+            .put_snapshot(&snapshot(user, "phone", "profile", &[1]))
+            .await
+            .unwrap();
+        let held = first.updated_at.timestamp_millis() as u64;
+
+        // Back-to-back overwrites can land in the same millisecond; each must
+        // still move the timestamp so a client holding `held` is rejected.
+        for payload in [[2u8], [3u8], [4u8]] {
+            let next = db
+                .put_snapshot(&snapshot(user, "desktop", "profile", &payload))
+                .await
+                .unwrap();
+            assert!(next.updated_at.timestamp_millis() as u64 > held);
+        }
+
+        let stale = db
+            .put_snapshot_conditional(&snapshot(user, "phone", "profile", &[9]), Some(held))
+            .await;
+        assert!(matches!(stale, Err(DbError::SnapshotConflict)));
+        let stored = db.get_snapshot(user, "profile").await.unwrap().unwrap();
+        assert_eq!(stored.ciphertext, vec![4]);
     }
 
     #[tokio::test]
