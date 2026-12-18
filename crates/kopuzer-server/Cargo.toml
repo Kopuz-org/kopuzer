@@ -32,6 +32,7 @@ argon2 = { workspace = true }
 jsonwebtoken = { workspace = true }
 webauthn-rs = { workspace = true }
 reqwest = { workspace = true }
+hmac = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
@@ -51,3 +52,4 @@ opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 prometheus = { workspace = true }
 url = { workspace = true }
+lofty = { workspace = true }

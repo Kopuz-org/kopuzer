@@ -91,12 +91,30 @@ config:
     rpId: kopuz.example.com
     rpOrigin: https://auth.kopuz.example.com
     rpName: Kopuz
+  locker:
+    # Local storage uses an emptyDir volume per pod; set backend=s3 with S3/MinIO secrets for shared storage across replicas.
+    backend: local
+    dataDir: /var/lib/kopuzer/locker
+    tmpDir: /var/lib/kopuzer/locker/tmp
+    maxTrackBytes: 536870912
+    quotaBytes: 10737418240
+    s3:
+      endpoint: ""
+      bucket: ""
+      region: us-east-1
+      pathStyle: true
   telemetry:
     # OpenTelemetry is OFF by default; enable to export OTLP traces/metrics to Grafana/Tempo/Prometheus.
     otelEnabled: false
     otlpEndpoint: http://otel-collector.observability.svc.cluster.local:4317
     serviceName: kopuzer
     prometheusMetricsEnabled: false
+  # Optional self-host music library. Set musicDir to a path inside the pod that
+  # you mount read-only (for example a PVC or hostPath); empty disables it.
+  selfHost:
+    musicDir: ""
+    scanOnStartup: true
+    rescanIntervalSecs: 0
 
 # Secret values used when `existingSecret` is empty.
 secrets:
@@ -114,6 +132,9 @@ secrets:
     applePrivateKeyPem: ""
     facebookAppId: ""
     facebookAppSecret: ""
+  locker:
+    s3AccessKey: ""
+    s3SecretKey: ""
 
 serviceMonitor:
   enabled: false

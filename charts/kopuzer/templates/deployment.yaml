@@ -49,6 +49,9 @@ spec:
                 name: {{ include "kopuzer.fullname" . }}
             - secretRef:
                 name: {{ include "kopuzer.secretName" . }}
+          volumeMounts:
+            - name: locker-data
+              mountPath: {{ .Values.config.locker.dataDir | quote }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -63,6 +66,9 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: locker-data
+          emptyDir: {}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
