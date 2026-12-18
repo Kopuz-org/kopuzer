@@ -18,6 +18,8 @@ pub enum DbError {
     UnverifiedEmailConflict,
     #[error("not found")]
     NotFound,
+    #[error("snapshot was modified since the expected version")]
+    SnapshotConflict,
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 }
@@ -745,17 +747,81 @@ impl Database {
         &self,
         snap: &NewSyncSnapshot<'_>,
     ) -> Result<SyncSnapshotRow, DbError> {
+        self.put_snapshot_conditional(snap, None).await
+    }
+
+    /// Store a snapshot. When `expected_updated_at_unix_ms` is `Some`, the
+    /// write only applies if the existing snapshot's `updated_at`, truncated
+    /// to milliseconds, matches it; a missing snapshot or a mismatch returns
+    /// `DbError::SnapshotConflict`. The check and write share a transaction
+    /// and lock the existing row so concurrent conditional writers serialize.
+    pub async fn put_snapshot_conditional(
+        &self,
+        snap: &NewSyncSnapshot<'_>,
+        expected_updated_at_unix_ms: Option<u64>,
+    ) -> Result<SyncSnapshotRow, DbError> {
+        let Some(expected_updated_at_unix_ms) = expected_updated_at_unix_ms else {
+            let row = sqlx::query_as::<_, SyncSnapshotRow>(
+                r#"
+                INSERT INTO sync_snapshots (user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+                ON CONFLICT (user_id, kind) DO UPDATE
+                SET device_id = EXCLUDED.device_id,
+                    through_server_seq = EXCLUDED.through_server_seq,
+                    ciphertext = EXCLUDED.ciphertext,
+                    nonce = EXCLUDED.nonce,
+                    key_version = EXCLUDED.key_version,
+                    updated_at = GREATEST(NOW(), sync_snapshots.updated_at + INTERVAL '1 millisecond')
+                RETURNING user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at
+                "#,
+            )
+            .bind(snap.user_id)
+            .bind(snap.kind)
+            .bind(snap.device_id)
+            .bind(snap.through_server_seq)
+            .bind(snap.ciphertext)
+            .bind(snap.nonce)
+            .bind(snap.key_version)
+            .fetch_one(&self.pool)
+            .await?;
+            return Ok(row);
+        };
+
+        let mut tx = self.pool.begin().await?;
+        let current: Option<DateTime<Utc>> = sqlx::query_scalar(
+            r#"
+            SELECT updated_at
+            FROM sync_snapshots
+            WHERE user_id = $1 AND kind = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(snap.user_id)
+        .bind(snap.kind)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(current) = current else {
+            tx.rollback().await?;
+            return Err(DbError::SnapshotConflict);
+        };
+        if current.timestamp_millis().max(0) as u64 != expected_updated_at_unix_ms {
+            tx.rollback().await?;
+            return Err(DbError::SnapshotConflict);
+        }
+
+        // Advance by at least one millisecond so the value returned to the
+        // client always differs from the expected timestamp, even if both
+        // writes land in the same millisecond.
         let row = sqlx::query_as::<_, SyncSnapshotRow>(
             r#"
-            INSERT INTO sync_snapshots (user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-            ON CONFLICT (user_id, kind) DO UPDATE
-            SET device_id = EXCLUDED.device_id,
-                through_server_seq = EXCLUDED.through_server_seq,
-                ciphertext = EXCLUDED.ciphertext,
-                nonce = EXCLUDED.nonce,
-                key_version = EXCLUDED.key_version,
-                updated_at = NOW()
+            UPDATE sync_snapshots
+            SET device_id = $3,
+                through_server_seq = $4,
+                ciphertext = $5,
+                nonce = $6,
+                key_version = $7,
+                updated_at = GREATEST(NOW(), updated_at + INTERVAL '1 millisecond')
+            WHERE user_id = $1 AND kind = $2
             RETURNING user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at
             "#,
         )
@@ -766,8 +832,9 @@ impl Database {
         .bind(snap.ciphertext)
         .bind(snap.nonce)
         .bind(snap.key_version)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(row)
     }
 
@@ -944,5 +1011,153 @@ pub(crate) mod tests {
         }
         follow(&mut cursor).await;
         assert_eq!(seen.len(), 8 * 40);
+    }
+
+    fn snapshot<'a>(
+        user_id: Uuid,
+        device_id: &'a str,
+        kind: &'a str,
+        payload: &'a [u8],
+    ) -> NewSyncSnapshot<'a> {
+        NewSyncSnapshot {
+            user_id,
+            device_id,
+            kind,
+            through_server_seq: 1,
+            ciphertext: payload,
+            nonce: &[2],
+            key_version: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_snapshot_write_with_matching_timestamp_succeeds() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let first = db
+            .put_snapshot(&snapshot(user, "phone", "profile", &[1]))
+            .await
+            .unwrap();
+        let expected = first.updated_at.timestamp_millis() as u64;
+
+        let second = db
+            .put_snapshot_conditional(&snapshot(user, "desktop", "profile", &[9]), Some(expected))
+            .await
+            .unwrap();
+
+        assert_eq!(second.ciphertext, vec![9]);
+        assert_eq!(second.device_id, "desktop");
+        assert!(second.updated_at.timestamp_millis() as u64 > expected);
+    }
+
+    #[tokio::test]
+    async fn conditional_snapshot_write_with_stale_timestamp_conflicts() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let first = db
+            .put_snapshot(&snapshot(user, "phone", "profile", &[1]))
+            .await
+            .unwrap();
+        let stale = first.updated_at.timestamp_millis() as u64 - 1;
+
+        let result = db
+            .put_snapshot_conditional(&snapshot(user, "desktop", "profile", &[9]), Some(stale))
+            .await;
+
+        assert!(matches!(result, Err(DbError::SnapshotConflict)));
+        let stored = db.get_snapshot(user, "profile").await.unwrap().unwrap();
+        assert_eq!(stored.ciphertext, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn conditional_snapshot_write_without_existing_snapshot_conflicts() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+
+        let result = db
+            .put_snapshot_conditional(&snapshot(user, "phone", "profile", &[1]), Some(0))
+            .await;
+
+        assert!(matches!(result, Err(DbError::SnapshotConflict)));
+        assert!(db.get_snapshot(user, "profile").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn unconditional_snapshot_write_still_overwrites() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        db.put_snapshot(&snapshot(user, "phone", "profile", &[1]))
+            .await
+            .unwrap();
+
+        let second = db
+            .put_snapshot(&snapshot(user, "desktop", "profile", &[9]))
+            .await
+            .unwrap();
+
+        assert_eq!(second.ciphertext, vec![9]);
+        let stored = db.get_snapshot(user, "profile").await.unwrap().unwrap();
+        assert_eq!(stored.ciphertext, vec![9]);
+    }
+
+    #[tokio::test]
+    async fn unconditional_write_invalidates_a_held_timestamp() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let first = db
+            .put_snapshot(&snapshot(user, "phone", "profile", &[1]))
+            .await
+            .unwrap();
+        let held = first.updated_at.timestamp_millis() as u64;
+
+        // Back-to-back overwrites can land in the same millisecond; each must
+        // still move the timestamp so a client holding `held` is rejected.
+        for payload in [[2u8], [3u8], [4u8]] {
+            let next = db
+                .put_snapshot(&snapshot(user, "desktop", "profile", &payload))
+                .await
+                .unwrap();
+            assert!(next.updated_at.timestamp_millis() as u64 > held);
+        }
+
+        let stale = db
+            .put_snapshot_conditional(&snapshot(user, "phone", "profile", &[9]), Some(held))
+            .await;
+        assert!(matches!(stale, Err(DbError::SnapshotConflict)));
+        let stored = db.get_snapshot(user, "profile").await.unwrap().unwrap();
+        assert_eq!(stored.ciphertext, vec![4]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_conditional_snapshot_writers_have_one_winner() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let first = db
+            .put_snapshot(&snapshot(user, "phone", "profile", &[1]))
+            .await
+            .unwrap();
+        let expected = first.updated_at.timestamp_millis() as u64;
+
+        let spawn_writer = |device: &'static str, payload: &'static [u8]| {
+            let db = db.clone();
+            tokio::spawn(async move {
+                db.put_snapshot_conditional(
+                    &snapshot(user, device, "profile", payload),
+                    Some(expected),
+                )
+                .await
+            })
+        };
+        let (left, right) =
+            tokio::join!(spawn_writer("phone", &[7]), spawn_writer("desktop", &[8]));
+        let results = [left.unwrap(), right.unwrap()];
+
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        let conflicts = results
+            .iter()
+            .filter(|r| matches!(r, Err(DbError::SnapshotConflict)))
+            .count();
+        assert_eq!(winners, 1);
+        assert_eq!(conflicts, 1);
     }
 }
