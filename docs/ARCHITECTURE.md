@@ -196,7 +196,7 @@ All upstream HTTP calls use `METADATA_HTTP_TIMEOUT_SECS` (default `10`). Network
 
 ### Cache Storage, Keys, and TTLs
 
-Cached entries live in PostgreSQL table `metadata_cache` (`cache_key TEXT PRIMARY KEY`, `kind`, `payload BYTEA`, `content_type`, `provider`, `source_url`, `found`, `fetched_at`, `expires_at`) and are shared across all users. Payloads are self-contained encoded protobuf messages; cover rows also store the image content type. Fresh rows with `expires_at > NOW()` are served with `from_cache=true`, including negative entries (`found=false`, `from_cache=true`). Expired rows are ignored and opportunistically deleted on read.
+Cached entries live in PostgreSQL table `metadata_cache` (`cache_key TEXT PRIMARY KEY`, `kind`, `payload BYTEA`, `content_type`, `provider`, `source_url`, `found`, `fetched_at`, `expires_at`) and are shared across all users. Payloads are self-contained encoded protobuf messages; cover rows also store the image content type. Fresh rows with `expires_at > NOW()` are served with `from_cache=true`, including negative entries (`found=false`, `from_cache=true`). Expired rows are ignored and deleted on read; when `METADATA_ENABLED` is on, an hourly task also deletes every expired row so keys that are never requested again do not accumulate.
 
 Cache keys are namespaced by kind and normalized (trimmed, case-folded, whitespace-collapsed) query:
 

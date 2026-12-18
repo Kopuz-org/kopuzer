@@ -1878,6 +1878,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn purge_removes_only_expired_rows() {
+        let Some(db) = test_db().await else { return };
+        let suffix = Uuid::new_v4();
+        for (key, ttl) in [("live", 3600i64), ("stale", -60)] {
+            db.put_metadata_cache(&NewMetadataCache {
+                cache_key: &format!("purge-{key}-{suffix}"),
+                kind: "lyrics",
+                payload: &[],
+                content_type: "",
+                provider: "test",
+                source_url: "",
+                found: false,
+                expires_at: Utc::now() + chrono::Duration::seconds(ttl),
+            })
+            .await
+            .unwrap();
+        }
+        assert!(db.purge_expired_metadata_cache().await.unwrap() >= 1);
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT cache_key FROM metadata_cache WHERE cache_key LIKE $1 ORDER BY cache_key",
+        )
+        .bind(format!("purge-%-{suffix}"))
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(left, vec![format!("purge-live-{suffix}")]);
+    }
+
+    #[tokio::test]
     async fn not_found_lookups_are_negatively_cached() {
         let Some(db) = test_db().await else { return };
         let suffix = Uuid::new_v4().to_string();

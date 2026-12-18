@@ -57,6 +57,21 @@ async fn main() -> Result<()> {
     };
     let metadata_grpc =
         MetadataGrpc::new(state.clone()).context("failed to build metadata HTTP client")?;
+    if config.metadata.enabled {
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                match db.purge_expired_metadata_cache().await {
+                    Ok(0) => {}
+                    Ok(purged) => tracing::info!(purged, "purged expired metadata cache rows"),
+                    Err(error) => tracing::warn!(%error, "metadata cache purge failed"),
+                }
+            }
+        });
+    }
 
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter

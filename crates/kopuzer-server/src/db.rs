@@ -848,6 +848,15 @@ impl Database {
         Ok(row)
     }
 
+    /// Delete every expired cache row. Reads only drop an expired row for the
+    /// key they ask for, so keys nobody asks for again would otherwise stay.
+    pub async fn purge_expired_metadata_cache(&self) -> Result<u64, DbError> {
+        let result = sqlx::query("DELETE FROM metadata_cache WHERE expires_at <= NOW()")
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn put_metadata_cache(&self, entry: &NewMetadataCache<'_>) -> Result<(), DbError> {
         sqlx::query(
             r#"
