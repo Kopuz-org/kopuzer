@@ -18,6 +18,8 @@ pub enum DbError {
     UnverifiedEmailConflict,
     #[error("not found")]
     NotFound,
+    #[error("at most {0} active recap shares per user; delete one first")]
+    RecapShareLimit(i64),
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 }
@@ -1107,16 +1109,25 @@ impl Database {
         Ok((totals, top_artists, top_tracks, top_albums))
     }
 
+    /// Store a recap share unless the user already has `max_active` unexpired
+    /// ones. The user's expired shares are deleted in the same statement.
     pub async fn create_recap_share(
         &self,
         share: &NewRecapShare<'_>,
+        max_active: i64,
     ) -> Result<RecapShareRow, DbError> {
         let row = sqlx::query_as::<_, RecapShareRow>(
             r#"
+            WITH purged AS (
+                DELETE FROM recap_shares WHERE user_id = $2 AND expires_at <= NOW()
+            )
             INSERT INTO recap_shares (
                 token, user_id, period, anchor, utc_offset_minutes, snapshot, expires_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            SELECT $1, $2, $3, $4, $5, $6, $7
+            WHERE (
+                SELECT COUNT(*) FROM recap_shares WHERE user_id = $2 AND expires_at > NOW()
+            ) < $8
             RETURNING token, user_id, period, anchor, utc_offset_minutes, snapshot, created_at, expires_at
             "#,
         )
@@ -1127,9 +1138,10 @@ impl Database {
         .bind(share.utc_offset_minutes)
         .bind(share.snapshot)
         .bind(share.expires_at)
-        .fetch_one(&self.pool)
+        .bind(max_active)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(row)
+        row.ok_or(DbError::RecapShareLimit(max_active))
     }
 
     pub async fn get_active_recap_share(

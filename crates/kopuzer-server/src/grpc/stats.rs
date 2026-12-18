@@ -9,11 +9,14 @@ use kopuzer_proto::v1::{
 use rand::RngCore;
 use tonic::{Request, Response, Status};
 
-use crate::db::{Database, NewRecapShare};
+use crate::db::{Database, DbError, NewRecapShare};
 use crate::grpc::AppState;
 use crate::stats::{RecapBounds, RecapSnapshot, resolve_recap_period, validate_listens};
 
 const MAX_SHARE_TTL_YEARS: i64 = 100;
+/// Unexpired recap shares one user may hold. There is no RPC to list them,
+/// so without a cap a client could create shares it can never find again.
+const MAX_ACTIVE_RECAP_SHARES: i64 = 50;
 
 #[derive(Clone)]
 pub struct StatsGrpc {
@@ -169,17 +172,23 @@ impl StatsService for StatsGrpc {
         let row = self
             .state
             .db
-            .create_recap_share(&NewRecapShare {
-                user_id: auth.user_id,
-                token: &token,
-                period: &bounds.period,
-                anchor: &bounds.anchor,
-                utc_offset_minutes: bounds.utc_offset_minutes,
-                snapshot: &snapshot_json,
-                expires_at,
-            })
+            .create_recap_share(
+                &NewRecapShare {
+                    user_id: auth.user_id,
+                    token: &token,
+                    period: &bounds.period,
+                    anchor: &bounds.anchor,
+                    utc_offset_minutes: bounds.utc_offset_minutes,
+                    snapshot: &snapshot_json,
+                    expires_at,
+                },
+                MAX_ACTIVE_RECAP_SHARES,
+            )
             .await
-            .map_err(internal)?;
+            .map_err(|error| match error {
+                DbError::RecapShareLimit(_) => Status::resource_exhausted(error.to_string()),
+                other => internal(other),
+            })?;
         Ok(Response::new(RecapShare {
             url_path: format!("/recap/{}", row.token),
             token: row.token,
@@ -301,6 +310,35 @@ mod tests {
         .await
         .unwrap()
         .into_inner()
+    }
+
+    #[tokio::test]
+    async fn recap_shares_are_capped_per_user() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let snapshot_json = serde_json::to_value(RecapSnapshot::default()).unwrap();
+        let share = |token: String| async {
+            let token = token;
+            db.create_recap_share(
+                &NewRecapShare {
+                    user_id: user,
+                    token: &token,
+                    period: "month",
+                    anchor: "2026-05",
+                    utc_offset_minutes: 0,
+                    snapshot: &snapshot_json,
+                    expires_at: Utc::now() + Duration::hours(1),
+                },
+                2,
+            )
+            .await
+        };
+        share(format!("cap-a-{}", Uuid::new_v4())).await.unwrap();
+        share(format!("cap-b-{}", Uuid::new_v4())).await.unwrap();
+        let err = share(format!("cap-c-{}", Uuid::new_v4()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::RecapShareLimit(2)));
     }
 
     #[tokio::test]
@@ -850,15 +888,18 @@ mod tests {
         let token = format!("expired-{}", Uuid::new_v4());
         let snapshot_json = serde_json::to_value(&snapshot).unwrap();
         let row = db
-            .create_recap_share(&NewRecapShare {
-                user_id: user,
-                token: &token,
-                period: "month",
-                anchor: "2026-05",
-                utc_offset_minutes: 0,
-                snapshot: &snapshot_json,
-                expires_at: Utc::now() - Duration::seconds(1),
-            })
+            .create_recap_share(
+                &NewRecapShare {
+                    user_id: user,
+                    token: &token,
+                    period: "month",
+                    anchor: "2026-05",
+                    utc_offset_minutes: 0,
+                    snapshot: &snapshot_json,
+                    expires_at: Utc::now() - Duration::seconds(1),
+                },
+                50,
+            )
             .await
             .unwrap();
         assert_eq!(row.token, token);

@@ -380,15 +380,18 @@ mod tests {
         };
         let token = format!("expired-{}", Uuid::new_v4());
         let snapshot_json = serde_json::to_value(&snapshot).unwrap();
-        db.create_recap_share(&NewRecapShare {
-            user_id: user,
-            token: &token,
-            period: "month",
-            anchor: "2026-05",
-            utc_offset_minutes: 0,
-            snapshot: &snapshot_json,
-            expires_at: Utc::now() - Duration::seconds(5),
-        })
+        db.create_recap_share(
+            &NewRecapShare {
+                user_id: user,
+                token: &token,
+                period: "month",
+                anchor: "2026-05",
+                utc_offset_minutes: 0,
+                snapshot: &snapshot_json,
+                expires_at: Utc::now() - Duration::seconds(5),
+            },
+            50,
+        )
         .await
         .unwrap();
 
