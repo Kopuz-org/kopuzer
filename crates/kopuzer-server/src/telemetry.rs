@@ -38,6 +38,10 @@ pub struct Metrics {
     pub transcode_cache_hits_total: IntCounter,
     pub transcode_cache_misses_total: IntCounter,
     pub transcode_errors_total: IntCounter,
+    pub pairing_sessions_created_total: IntCounter,
+    pub pairing_sessions_completed_total: IntCounter,
+    pub backups_uploaded_total: IntCounter,
+    pub backups_deleted_total: IntCounter,
     pub active_device_tunnels: IntGauge,
     pub active_jam_members: IntGauge,
 }
@@ -61,6 +65,22 @@ impl Metrics {
         let sync_ops_pushed_total = IntCounter::new(
             "kopuzer_sync_ops_pushed_total",
             "Total encrypted sync ops persisted",
+        )?;
+        let pairing_sessions_created_total = IntCounter::new(
+            "kopuzer_pairing_sessions_created_total",
+            "Total QR device pairing sessions created",
+        )?;
+        let pairing_sessions_completed_total = IntCounter::new(
+            "kopuzer_pairing_sessions_completed_total",
+            "Total QR device pairing sessions completed with a sealed key",
+        )?;
+        let backups_uploaded_total = IntCounter::new(
+            "kopuzer_backups_uploaded_total",
+            "Total encrypted full backups stored",
+        )?;
+        let backups_deleted_total = IntCounter::new(
+            "kopuzer_backups_deleted_total",
+            "Total encrypted full backups deleted",
         )?;
         let active_device_tunnels = IntGauge::new(
             "kopuzer_active_device_tunnels",
@@ -100,6 +120,10 @@ impl Metrics {
         registry.register(Box::new(transcode_cache_hits_total.clone()))?;
         registry.register(Box::new(transcode_cache_misses_total.clone()))?;
         registry.register(Box::new(transcode_errors_total.clone()))?;
+        registry.register(Box::new(pairing_sessions_created_total.clone()))?;
+        registry.register(Box::new(pairing_sessions_completed_total.clone()))?;
+        registry.register(Box::new(backups_uploaded_total.clone()))?;
+        registry.register(Box::new(backups_deleted_total.clone()))?;
         registry.register(Box::new(active_device_tunnels.clone()))?;
         registry.register(Box::new(active_jam_members.clone()))?;
 
@@ -114,6 +138,10 @@ impl Metrics {
             transcode_cache_hits_total,
             transcode_cache_misses_total,
             transcode_errors_total,
+            pairing_sessions_created_total,
+            pairing_sessions_completed_total,
+            backups_uploaded_total,
+            backups_deleted_total,
             active_device_tunnels,
             active_jam_members,
         })

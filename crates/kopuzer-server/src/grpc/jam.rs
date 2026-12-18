@@ -130,6 +130,7 @@ impl JamService for JamGrpc {
                 &invite_code,
                 &name,
                 policy as i16,
+                req.is_public,
                 &initial_state,
             )
             .await
@@ -532,5 +533,31 @@ fn room_row_to_proto(row: &JamRoomRow, members: Vec<JamMember>) -> JamRoom {
         playback: Some(stored_state_to_proto(playback)),
         members,
         created_at_unix_ms: row.created_at.timestamp_millis(),
+        is_public: row.is_public,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_conversion_reports_public_flag() {
+        let row = JamRoomRow {
+            id: Uuid::new_v4(),
+            invite_code: "ABC234".into(),
+            name: "Room".into(),
+            host_user_id: Uuid::new_v4(),
+            policy: 1,
+            is_public: true,
+            state_json: serde_json::json!({}),
+            created_at: Utc::now(),
+        };
+        assert!(room_row_to_proto(&row, Vec::new()).is_public);
+        let private = JamRoomRow {
+            is_public: false,
+            ..row
+        };
+        assert!(!room_row_to_proto(&private, Vec::new()).is_public);
     }
 }

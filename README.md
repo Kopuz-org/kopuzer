@@ -1,6 +1,6 @@
 # Kopuzer
 
-Central Protobuf + gRPC hub for [Kopuz](https://github.com/Kopuz-org/kopuz): end-to-end encrypted cross-device sync, anywhere remote control (phone <-> desktop), Listen-Together Jam rooms, a personal music locker, and an opt-in Last.fm / ListenBrainz scrobble relay.
+Central Protobuf + gRPC hub for [Kopuz](https://github.com/Kopuz-org/kopuz): end-to-end encrypted cross-device sync, anywhere remote control (phone <-> desktop), Listen-Together Jam rooms, a personal music locker, a shared catalog metadata cache, opt-in social features, and an opt-in Last.fm / ListenBrainz scrobble relay.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural specification (wire contracts, auth & OAuth email-linking invariants, Redis rate limiter, E2EE sync model, Jam clock sync, schema, and telemetry).
 
@@ -16,10 +16,16 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural spec
 - **Redis IP Rate Limiting:**
   - 3 failed login attempts per IP trigger a **1-hour cooldown** (`RESOURCE_EXHAUSTED` with `retry-after` metadata).
   - Counter resets immediately upon a successful login.
+- **QR / Short-Code Device Pairing (`PairingService`):** Short-lived pairing sessions with QR payloads or 8-character codes (`PAIRING_TTL_SECS`, default 120s), encrypted key handoff where the hub only stores ciphertext, owner-scoped polling, and single-use result fetching.
 - **E2EE Op-Log Sync (`SyncService`):** Append-only encrypted deltas deduplicated by `(device_id, client_seq)`, live `WatchOps` stream via Redis Pub/Sub, and encrypted snapshots for compaction or queue handoff.
+- **Encrypted Full Backups (`BackupService`):** E2EE full library database and settings backups restored on a new install, with a configurable size cap (`BACKUP_MAX_BYTES`) and per-device retention (`BACKUP_MAX_PER_DEVICE`) and a per-user cap (`BACKUP_MAX_PER_USER`).
 - **Anywhere Remote Control (`RemoteControlService`):** Bidirectional device tunnels + Redis Pub/Sub relay so devices can control each other across any network with E2EE payloads.
-- **Listen-Together Jam Rooms (`JamService`):** Short invite codes, server-authoritative clock sync (`JamClockPing`/`JamClockPong`), portable cross-backend track descriptors, and collaborative or host-controlled playback policies.
+- **Listen-Together Jam Rooms (`JamService`):** Short invite codes, server-authoritative clock sync (`JamClockPing`/`JamClockPong`), portable cross-backend track descriptors, collaborative or host-controlled playback policies, and optional public room discovery for authenticated users.
 - **Music Locker (`LockerService`):** Per-user private uploads streamed from S3/MinIO or a local filesystem backend (for development and tests), with streaming SHA-256 validation, content-addressed dedup and ref counting, per-user quotas, keyset pagination, and range streaming. On-demand transcoding to Opus or AAC with a bounded local cache lets mobile clients avoid pulling large lossless files. Kopuz treats it as one more music source next to Jellyfin, Subsonic, and the rest.
+- **Shared Metadata Cache (`MetadataService`):** PostgreSQL-backed cache shared by all users for LRCLIB lyrics, Cover Art Archive front covers, and MusicBrainz recording metadata, with configurable positive/negative TTLs, MusicBrainz rate limiting, and clean upstream error reporting.
+- **Opt-in Listening Stats and Recaps (`StatsService`):** Off by default because sync is E2EE; when enabled, records validated and deduplicated listens, computes monthly/yearly totals and top artists/tracks/albums in the caller's UTC offset, and creates expiring public recap cards at `/recap/{token}` (HTML + inline SVG) and `/recap/{token}.svg`.
+- **Friends, Privacy & Sharing (`SocialService`):** Opt-in profile discovery and friend requests, friend-only now-playing presence with a configurable TTL, end-to-end encrypted playlist shares behind public `/s/playlists/{token}` handoff links, and public Jam room listing. Every privacy setting defaults to off.
+- **Self-Host Music Library (`LibraryService`):** Point `SELF_HOST_MUSIC_DIR` at a music folder on a NAS or home server and Kopuzer scans it (recursively, skipping hidden files and symlinks), reads tags via `lofty`, and streams tracks with byte-range support to every authenticated device. Optional startup and periodic rescans keep the index fresh; auth and sync stay shared with the rest of the instance.
 - **Opt-in Scrobble Relay (`ScrobbleService`):** Per-user opt-in queue that forwards plaintext listens to Last.fm and ListenBrainz from the hub with deduplication, masked credential storage, exponential retry backoff, and owner-only queue inspection and retry.
 - **Observability (Default OFF):** OpenTelemetry OTLP trace exporter (`OTEL_ENABLED=false` by default) and Prometheus `/metrics` endpoint ready for Grafana, Tempo, and Prometheus.
 
@@ -41,7 +47,7 @@ OTEL_ENABLED=true PROMETHEUS_METRICS_ENABLED=true docker compose --profile telem
 
 Endpoints:
 - gRPC: `localhost:50051`
-- HTTP health / OAuth callback: `http://localhost:8080/healthz`, `/readyz`, `/oauth/{provider}/callback`
+- HTTP health / OAuth callback / playlist shares / public recaps: `http://localhost:8080/healthz`, `/readyz`, `/oauth/{provider}/callback`, `/s/playlists/{token}`, `/recap/{token}`, `/recap/{token}.svg`
 - Prometheus metrics (when enabled): `http://localhost:8080/metrics`
 - Grafana (with `--profile telemetry`): `http://localhost:3000` (`admin` / `admin`)
 

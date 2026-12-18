@@ -31,3 +31,6 @@ data:
   OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.config.telemetry.otlpEndpoint | quote }}
   OTEL_SERVICE_NAME: {{ .Values.config.telemetry.serviceName | quote }}
   PROMETHEUS_METRICS_ENABLED: {{ .Values.config.telemetry.prometheusMetricsEnabled | quote }}
+  SELF_HOST_MUSIC_DIR: {{ .Values.config.selfHost.musicDir | quote }}
+  SELF_HOST_SCAN_ON_STARTUP: {{ .Values.config.selfHost.scanOnStartup | quote }}
+  SELF_HOST_RESCAN_INTERVAL_SECS: {{ .Values.config.selfHost.rescanIntervalSecs | quote }}
