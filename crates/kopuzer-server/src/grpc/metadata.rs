@@ -1459,11 +1459,14 @@ mod tests {
 
     use crate::auth::mint_access_token;
     use crate::config::{
-        Config, JwtConfig, MetadataConfig, RateLimitConfig, ScrobbleConfig, TelemetryConfig,
+        BackupConfig, Config, JwtConfig, MetadataConfig, OAuthConfig, PairingConfig, PasskeyConfig,
+        RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, StatsConfig,
+        TelemetryConfig,
     };
     use crate::db::Database;
     use crate::db::tests::test_db;
     use crate::redis_store::RedisStore;
+    use crate::self_host::SelfHostLibrary;
     use crate::telemetry::Metrics;
 
     #[derive(Clone)]
@@ -1696,12 +1699,27 @@ mod tests {
                 max_login_attempts: 3,
                 cooldown_secs: 3600,
             },
-            oauth: crate::config::OAuthConfig::default(),
-            passkey: crate::config::PasskeyConfig {
+            oauth: OAuthConfig::default(),
+            passkey: PasskeyConfig {
                 enabled: false,
                 rp_id: "localhost".into(),
                 rp_origin: "http://localhost".into(),
                 rp_name: "Kopuz".into(),
+            },
+            stats: StatsConfig {
+                recap_share_ttl_secs: 3600,
+            },
+            social: SocialConfig {
+                now_playing_ttl_secs: 600,
+                playlist_share_ttl_secs: 90 * 24 * 60 * 60,
+            },
+            pairing: PairingConfig {
+                ttl: Duration::from_secs(120),
+            },
+            backup: BackupConfig {
+                max_bytes: 64 * 1024 * 1024,
+                max_per_device: 5,
+                max_per_user: 20,
             },
             telemetry: TelemetryConfig {
                 otel_enabled: false,
@@ -1720,6 +1738,7 @@ mod tests {
                 positive_ttl,
                 negative_ttl,
             },
+            self_host: SelfHostConfig::default(),
             scrobble: ScrobbleConfig::default(),
         };
         let redis = RedisStore::connect(&config.redis_url, config.rate_limit.clone())
@@ -1730,6 +1749,9 @@ mod tests {
         let passkeys = crate::auth::passkey::PasskeyService::new(&config.passkey)
             .expect("build passkey service");
         let metrics = Arc::new(Metrics::new().expect("build metrics"));
+        let library = Arc::new(
+            SelfHostLibrary::from_config(&config.self_host).expect("test self-host library"),
+        );
         let state = AppState {
             config: Arc::new(config),
             db,
@@ -1737,6 +1759,7 @@ mod tests {
             oauth,
             passkeys,
             metrics,
+            library,
         };
         MetadataGrpc::new(state).expect("build metadata grpc")
     }

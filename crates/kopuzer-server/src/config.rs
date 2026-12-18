@@ -1,7 +1,12 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+
+/// Smallest periodic rescan interval accepted when one is configured. Larger
+/// values are used as given; `0` disables the periodic task.
+pub const MIN_SELF_HOST_RESCAN_INTERVAL_SECS: u64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -14,9 +19,56 @@ pub struct Config {
     pub rate_limit: RateLimitConfig,
     pub oauth: OAuthConfig,
     pub passkey: PasskeyConfig,
+    pub stats: StatsConfig,
+    pub social: SocialConfig,
+    pub pairing: PairingConfig,
+    pub backup: BackupConfig,
     pub telemetry: TelemetryConfig,
     pub metadata: MetadataConfig,
+    pub self_host: SelfHostConfig,
     pub scrobble: ScrobbleConfig,
+}
+
+/// Optional self-host music library settings. When `music_dir` is unset or
+/// empty, `LibraryService` RPCs fail with `FAILED_PRECONDITION`.
+#[derive(Debug, Clone, Default)]
+pub struct SelfHostConfig {
+    pub music_dir: Option<PathBuf>,
+    pub scan_on_startup: bool,
+    pub rescan_interval_secs: u64,
+}
+
+impl SelfHostConfig {
+    pub fn from_env() -> Self {
+        let music_dir = opt_env("SELF_HOST_MUSIC_DIR").map(PathBuf::from);
+        Self {
+            music_dir,
+            scan_on_startup: bool_env("SELF_HOST_SCAN_ON_STARTUP", true),
+            rescan_interval_secs: normalize_self_host_rescan_interval(u64_env(
+                "SELF_HOST_RESCAN_INTERVAL_SECS",
+                0,
+            )),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.music_dir.is_some()
+    }
+}
+
+pub(crate) fn normalize_self_host_rescan_interval(raw: u64) -> u64 {
+    if raw == 0 {
+        0
+    } else {
+        raw.max(MIN_SELF_HOST_RESCAN_INTERVAL_SECS)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StatsConfig {
+    /// Lifetime of public recap share links, in seconds. Defaults to 30 days
+    /// and is clamped to at least 60 seconds.
+    pub recap_share_ttl_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +123,31 @@ pub struct PasskeyConfig {
     pub rp_id: String,
     pub rp_origin: String,
     pub rp_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SocialConfig {
+    /// How long a now-playing row stays visible after its last update.
+    pub now_playing_ttl_secs: u64,
+    /// Default lifetime used when CreatePlaylistShare sends expires_in_secs = 0.
+    pub playlist_share_ttl_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PairingConfig {
+    /// How long a pairing session, token, and short code remain valid.
+    pub ttl: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupConfig {
+    /// Maximum accepted ciphertext size for one encrypted backup.
+    pub max_bytes: usize,
+    /// Number of newest backups kept per (user, device).
+    pub max_per_device: i64,
+    /// Number of backups kept per user across all devices. Retention is per
+    /// device, so without this a caller could keep adding device ids.
+    pub max_per_user: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +274,21 @@ impl Config {
                 rp_origin: env_or("WEBAUTHN_RP_ORIGIN", "http://localhost:8080"),
                 rp_name: env_or("WEBAUTHN_RP_NAME", "Kopuz"),
             },
+            stats: StatsConfig {
+                recap_share_ttl_secs: u64_env("RECAP_SHARE_TTL_SECS", 30 * 24 * 3600).max(60),
+            },
+            social: SocialConfig {
+                now_playing_ttl_secs: u64_env("SOCIAL_NOW_PLAYING_TTL_SECS", 600),
+                playlist_share_ttl_secs: u64_env("PLAYLIST_SHARE_TTL_SECS", 90 * 24 * 60 * 60),
+            },
+            pairing: PairingConfig {
+                ttl: Duration::from_secs(u64_env("PAIRING_TTL_SECS", 120).max(30)),
+            },
+            backup: BackupConfig {
+                max_bytes: usize_env("BACKUP_MAX_BYTES", 64 * 1024 * 1024),
+                max_per_device: i64_env("BACKUP_MAX_PER_DEVICE", 5).max(1),
+                max_per_user: i64_env("BACKUP_MAX_PER_USER", 20).max(1),
+            },
             telemetry: TelemetryConfig {
                 otel_enabled,
                 otlp_endpoint: env_or("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317"),
@@ -223,6 +315,7 @@ impl Config {
                 )),
                 negative_ttl: Duration::from_secs(u64_env("METADATA_NEGATIVE_TTL_SECS", 3600)),
             },
+            self_host: SelfHostConfig::from_env(),
             scrobble: ScrobbleConfig {
                 enabled: bool_env("SCROBBLE_RELAY_ENABLED", true),
                 lastfm_api_key: env_or("LASTFM_API_KEY", ""),
@@ -287,6 +380,20 @@ fn u64_env(key: &str, default: u64) -> u64 {
 }
 
 fn u32_env(key: &str, default: u32) -> u32 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn usize_env(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn i64_env(key: &str, default: i64) -> i64 {
     std::env::var(key)
         .ok()
         .and_then(|v| v.trim().parse().ok())
