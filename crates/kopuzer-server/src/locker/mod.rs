@@ -3,10 +3,13 @@
 
 pub mod storage;
 
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
@@ -16,13 +19,16 @@ use kopuzer_proto::v1::{
     UploadTrackMeta,
 };
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::process::Command;
 use tonic::Status;
 use uuid::Uuid;
 
-use crate::config::LockerConfig;
+use crate::config::{LockerConfig, TranscodeConfig};
 use crate::db::{Database, LockerCommitError, LockerTrackRow, NewLockerTrack};
-use crate::locker::storage::{BlobStore, BlobStream, StorageError, object_key_for_hash};
+use crate::locker::storage::{
+    BlobStore, BlobStream, StorageError, object_key_for_hash, validate_object_key,
+};
 use crate::telemetry::Metrics;
 
 const DEFAULT_LIST_LIMIT: u32 = 100;
@@ -33,15 +39,92 @@ const MAX_TITLE_LEN: usize = 200;
 const MAX_ARTIST_LEN: usize = 200;
 const MAX_ALBUM_LEN: usize = 200;
 const MAX_CONTENT_TYPE_LEN: usize = 100;
+const MAX_FFMPEG_STDERR_CHARS: usize = 1000;
 
 pub type TrackChunkStream = Pin<Box<dyn Stream<Item = Result<TrackChunk, Status>> + Send>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscodeTarget {
+    pub quality: StreamQuality,
+    pub quality_code: i16,
+    pub codec: &'static str,
+    pub bitrate_kbps: u32,
+    pub container: &'static str,
+    pub extension: &'static str,
+    pub content_type: &'static str,
+}
+
+impl TranscodeTarget {
+    pub fn for_quality(quality: StreamQuality) -> Option<Self> {
+        let (quality_code, codec, bitrate_kbps, container, extension, content_type) = match quality
+        {
+            StreamQuality::Opus64 => (2, "libopus", 64, "ogg", "ogg", "audio/ogg"),
+            StreamQuality::Opus96 => (3, "libopus", 96, "ogg", "ogg", "audio/ogg"),
+            StreamQuality::Opus128 => (4, "libopus", 128, "ogg", "ogg", "audio/ogg"),
+            StreamQuality::Aac128 => (5, "aac", 128, "adts", "aac", "audio/aac"),
+            StreamQuality::Aac192 => (6, "aac", 192, "adts", "aac", "audio/aac"),
+            StreamQuality::Unspecified | StreamQuality::Original => return None,
+        };
+        Some(Self {
+            quality,
+            quality_code,
+            codec,
+            bitrate_kbps,
+            container,
+            extension,
+            content_type,
+        })
+    }
+}
 
 #[derive(Clone)]
 pub struct Locker {
     db: Database,
     storage: BlobStore,
     config: Arc<LockerConfig>,
+    transcode: TranscodeConfig,
+    /// Bounds concurrent ffmpeg jobs (`TRANSCODE_MAX_CONCURRENT`).
+    transcode_slots: Arc<tokio::sync::Semaphore>,
     metrics: Arc<Metrics>,
+}
+
+struct TempPathGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+struct CachedTranscode {
+    file: tokio::fs::File,
+    size_bytes: u64,
+    content_type: String,
+    evicted_keys: Vec<String>,
+}
+
+struct TranscodeError(Status);
+
+impl From<sqlx::Error> for TranscodeError {
+    fn from(error: sqlx::Error) -> Self {
+        Self(Status::internal(format!(
+            "transcode cache database error: {error}"
+        )))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,10 +143,22 @@ struct ValidatedMeta {
 impl Locker {
     pub fn new(db: Database, config: &LockerConfig, metrics: Arc<Metrics>) -> Result<Self> {
         let storage = BlobStore::from_config(config)?;
+        if config.transcode.enabled {
+            std::fs::create_dir_all(&config.transcode.cache_dir).with_context(|| {
+                format!(
+                    "failed to create transcode cache dir {:?}",
+                    config.transcode.cache_dir
+                )
+            })?;
+        }
         Ok(Self {
             db,
             storage,
             config: Arc::new(config.clone()),
+            transcode: config.transcode.clone(),
+            transcode_slots: Arc::new(tokio::sync::Semaphore::new(
+                config.transcode.max_concurrent.max(1),
+            )),
             metrics,
         })
     }
@@ -267,7 +362,7 @@ impl Locker {
     pub async fn delete_track(&self, user_id: Uuid, track_id: &str) -> Result<(), Status> {
         let id = parse_track_id(track_id)?;
         let storage = self.storage.clone();
-        let (found, _) = self
+        let (found, _, orphaned_transcodes) = self
             .db
             .delete_locker_track(user_id, id, move |key| {
                 Box::pin(async move { storage.delete(&key).await.map_err(|e| e.to_string()) })
@@ -277,6 +372,9 @@ impl Locker {
         if !found {
             return Err(Status::not_found("track not found"));
         }
+        for key in orphaned_transcodes {
+            remove_cache_object(&self.transcode.cache_dir, &key).await;
+        }
         Ok(())
     }
 
@@ -285,14 +383,17 @@ impl Locker {
         user_id: Uuid,
         req: StreamTrackRequest,
     ) -> Result<TrackChunkStream, Status> {
-        match StreamQuality::try_from(req.quality) {
-            Ok(StreamQuality::Unspecified | StreamQuality::Original) => {}
-            Ok(_) => {
-                return Err(Status::unimplemented(
-                    "transcoding is not available yet; request STREAM_QUALITY_ORIGINAL",
-                ));
-            }
-            Err(_) => return Err(Status::invalid_argument("unknown stream quality")),
+        let quality = StreamQuality::try_from(req.quality)
+            .map_err(|_| Status::invalid_argument("unknown stream quality"))?;
+        let target = match quality {
+            StreamQuality::Unspecified | StreamQuality::Original => None,
+            other => Some(
+                TranscodeTarget::for_quality(other)
+                    .ok_or_else(|| Status::invalid_argument("unknown stream quality"))?,
+            ),
+        };
+        if target.is_some() && !self.transcode.enabled {
+            return Err(Status::failed_precondition("transcoding is disabled"));
         }
 
         let id = parse_track_id(&req.track_id)?;
@@ -302,34 +403,302 @@ impl Locker {
             .await
             .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::not_found("track not found"))?;
-        let total_size = row.size_bytes.max(0) as u64;
-        if req.offset > total_size {
-            return Err(Status::out_of_range(format!(
-                "offset {} is past track size {total_size}",
-                req.offset
-            )));
-        }
-        let available = total_size - req.offset;
-        let want = if req.length == 0 {
-            available
-        } else {
-            req.length.min(available)
+        let source_size = row.size_bytes.max(0) as u64;
+
+        let Some(target) = target else {
+            let (offset, want) = range_window(source_size, req.offset, req.length)?;
+            if want == 0 {
+                return Ok(Box::pin(stream::empty()));
+            }
+            let inner = self
+                .storage
+                .get_stream(&row.object_key, offset, want)
+                .await
+                .map_err(storage_status)?;
+            return Ok(chunk_track_stream(
+                inner,
+                offset,
+                source_size,
+                row.content_type,
+                false,
+            ));
         };
+
+        let cached = self.ensure_transcoded(&row, source_size, target).await?;
+        let total_size = cached.size_bytes;
+        let content_type = cached.content_type.clone();
+        let (offset, want) = range_window(total_size, req.offset, req.length)?;
         if want == 0 {
             return Ok(Box::pin(stream::empty()));
         }
-
-        let inner = self
-            .storage
-            .get_stream(&row.object_key, req.offset, want)
-            .await
-            .map_err(storage_status)?;
+        let inner = file_range_stream(cached.file, offset, want).await?;
         Ok(chunk_track_stream(
             inner,
-            req.offset,
+            offset,
             total_size,
-            row.content_type,
+            content_type,
+            true,
         ))
+    }
+
+    /// A cache hit read without the per-transcode lock, or `None` on a miss.
+    async fn cached_transcode(
+        &self,
+        blob_hash: &str,
+        target: TranscodeTarget,
+        cache_path: &Path,
+    ) -> Result<Option<CachedTranscode>, Status> {
+        let Some(existing) = self
+            .db
+            .transcode_cache_get(blob_hash, target.quality_code)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        if existing.content_type != target.content_type {
+            return Ok(None);
+        }
+        let Ok(file) = tokio::fs::File::open(cache_path).await else {
+            return Ok(None);
+        };
+        let Ok(metadata) = file.metadata().await else {
+            return Ok(None);
+        };
+        if metadata.len() != existing.size_bytes.max(0) as u64 {
+            return Ok(None);
+        }
+        self.db
+            .transcode_cache_touch(blob_hash, target.quality_code)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        self.metrics.transcode_cache_hits_total.inc();
+        Ok(Some(CachedTranscode {
+            file,
+            size_bytes: metadata.len(),
+            content_type: target.content_type.to_string(),
+            evicted_keys: Vec::new(),
+        }))
+    }
+
+    async fn ensure_transcoded(
+        &self,
+        row: &LockerTrackRow,
+        source_size: u64,
+        target: TranscodeTarget,
+    ) -> Result<CachedTranscode, Status> {
+        let cache_object_key =
+            transcode_object_key(&row.blob_hash, target).map_err(Status::internal)?;
+        let cache_path = transcode_cache_path(&self.transcode.cache_dir, &cache_object_key)
+            .map_err(storage_status)?;
+        let lock_key = format!("transcode:{}:{}", row.blob_hash, target.quality_code);
+        let storage = self.storage.clone();
+        let metrics = self.metrics.clone();
+        let config = self.transcode.clone();
+        let blob_hash = row.blob_hash.clone();
+        let source_key = row.object_key.clone();
+
+        // Serve a finished transcode without queueing: only misses wait for a
+        // slot, and a miss holds a DB connection while ffmpeg runs, so the
+        // slot count also bounds pool use.
+        if let Some(hit) = self
+            .cached_transcode(&blob_hash, target, &cache_path)
+            .await?
+        {
+            return Ok(hit);
+        }
+        let _slot = self
+            .transcode_slots
+            .acquire()
+            .await
+            .map_err(|_| Status::unavailable("transcoding is shutting down"))?;
+
+        let mut tx = self
+            .db
+            .begin_advisory_xact_lock(&lock_key)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let outcome: Result<CachedTranscode, TranscodeError> = async {
+            if let Some(existing) =
+                Database::transcode_cache_get_tx(&mut tx, &blob_hash, target.quality_code).await?
+                && existing.content_type == target.content_type
+                && let Ok(file) = tokio::fs::File::open(&cache_path).await
+                && let Ok(metadata) = file.metadata().await
+                && metadata.len() == existing.size_bytes.max(0) as u64
+            {
+                Database::transcode_cache_touch_tx(&mut tx, &blob_hash, target.quality_code)
+                    .await?;
+                metrics.transcode_cache_hits_total.inc();
+                return Ok(CachedTranscode {
+                    file,
+                    size_bytes: metadata.len(),
+                    content_type: target.content_type.to_string(),
+                    evicted_keys: Vec::new(),
+                });
+            }
+
+            metrics.transcode_cache_misses_total.inc();
+            let parent = cache_path.parent().ok_or_else(|| {
+                TranscodeError(Status::internal(
+                    "transcode cache path has no parent directory",
+                ))
+            })?;
+            tokio::fs::create_dir_all(parent).await.map_err(|error| {
+                metrics.transcode_errors_total.inc();
+                TranscodeError(Status::internal(format!(
+                    "failed to create transcode cache directory: {error}"
+                )))
+            })?;
+
+            let input_path = config
+                .cache_dir
+                .join(format!(".input-{}.tmp", Uuid::new_v4()));
+            let _input_guard = TempPathGuard::new(input_path.clone());
+            let mut source_stream = storage
+                .get_stream(&source_key, 0, source_size)
+                .await
+                .map_err(|error| {
+                    metrics.transcode_errors_total.inc();
+                    TranscodeError(storage_status(error))
+                })?;
+            let mut input_file = tokio::fs::File::create(&input_path)
+                .await
+                .map_err(|error| {
+                    metrics.transcode_errors_total.inc();
+                    TranscodeError(Status::internal(format!(
+                        "failed to create transcode input temp file: {error}"
+                    )))
+                })?;
+            while let Some(chunk) = source_stream.next().await {
+                let chunk = chunk.map_err(|error| {
+                    metrics.transcode_errors_total.inc();
+                    TranscodeError(storage_status(error))
+                })?;
+                input_file.write_all(&chunk).await.map_err(|error| {
+                    metrics.transcode_errors_total.inc();
+                    TranscodeError(Status::internal(format!(
+                        "failed to write transcode input temp file: {error}"
+                    )))
+                })?;
+            }
+            input_file.flush().await.map_err(|error| {
+                metrics.transcode_errors_total.inc();
+                TranscodeError(Status::internal(format!(
+                    "failed to flush transcode input temp file: {error}"
+                )))
+            })?;
+            drop(input_file);
+
+            let output_path = parent.join(format!(
+                ".{}.{}.tmp",
+                format_args!("{}.{}", target.quality_code, target.extension),
+                Uuid::new_v4()
+            ));
+            let mut output_guard = TempPathGuard::new(output_path.clone());
+            let args = ffmpeg_args(target, &input_path, &output_path);
+            let mut command = Command::new(&config.ffmpeg_path);
+            command
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let output = match tokio::time::timeout(config.timeout, command.output()).await {
+                Err(_) => {
+                    metrics.transcode_errors_total.inc();
+                    return Err(TranscodeError(Status::internal(format!(
+                        "ffmpeg timed out after {} seconds",
+                        config.timeout.as_secs()
+                    ))));
+                }
+                Ok(Err(error)) => {
+                    metrics.transcode_errors_total.inc();
+                    return Err(TranscodeError(Status::failed_precondition(format!(
+                        "failed to spawn ffmpeg '{}': {error}",
+                        config.ffmpeg_path
+                    ))));
+                }
+                Ok(Ok(output)) if !output.status.success() => {
+                    metrics.transcode_errors_total.inc();
+                    let stderr = stderr_snippet(&String::from_utf8_lossy(&output.stderr));
+                    return Err(TranscodeError(Status::internal(format!(
+                        "ffmpeg exited with {}: {stderr}",
+                        output.status
+                    ))));
+                }
+                Ok(Ok(output)) => output,
+            };
+            let _ = output;
+            let out_metadata = tokio::fs::metadata(&output_path).await.map_err(|error| {
+                metrics.transcode_errors_total.inc();
+                TranscodeError(Status::internal(format!(
+                    "ffmpeg did not produce an output file: {error}"
+                )))
+            })?;
+            if out_metadata.len() == 0 {
+                metrics.transcode_errors_total.inc();
+                return Err(TranscodeError(Status::internal(
+                    "ffmpeg produced an empty transcode output",
+                )));
+            }
+            tokio::fs::rename(&output_path, &cache_path)
+                .await
+                .map_err(|error| {
+                    metrics.transcode_errors_total.inc();
+                    TranscodeError(Status::internal(format!(
+                        "failed to store transcode cache file: {error}"
+                    )))
+                })?;
+            output_guard.disarm();
+            let size_bytes = out_metadata.len();
+            let file = tokio::fs::File::open(&cache_path).await.map_err(|error| {
+                metrics.transcode_errors_total.inc();
+                TranscodeError(Status::internal(format!(
+                    "failed to open transcode cache file: {error}"
+                )))
+            })?;
+            Database::transcode_cache_upsert_tx(
+                &mut tx,
+                &blob_hash,
+                target.quality_code,
+                &cache_object_key,
+                size_bytes.min(i64::MAX as u64) as i64,
+                target.content_type,
+            )
+            .await?;
+            let evicted_keys = Database::transcode_cache_evict_tx(
+                &mut tx,
+                config.cache_max_bytes,
+                &blob_hash,
+                target.quality_code,
+            )
+            .await?;
+            Ok(CachedTranscode {
+                file,
+                size_bytes,
+                content_type: target.content_type.to_string(),
+                evicted_keys,
+            })
+        }
+        .await;
+
+        let result = match outcome {
+            Ok(cached) => {
+                tx.commit().await.map_err(|error| {
+                    metrics.transcode_errors_total.inc();
+                    Status::internal(format!("failed to commit transcode cache: {error}"))
+                })?;
+                cached
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error.0);
+            }
+        };
+        for key in &result.evicted_keys {
+            remove_cache_object(&self.transcode.cache_dir, key).await;
+        }
+        Ok(result)
     }
 
     pub async fn get_usage(&self, user_id: Uuid) -> Result<LockerUsage, Status> {
@@ -381,6 +750,7 @@ fn chunk_track_stream(
     offset: u64,
     total_size: u64,
     content_type: String,
+    transcoded: bool,
 ) -> TrackChunkStream {
     struct State {
         inner: BlobStream,
@@ -388,6 +758,7 @@ fn chunk_track_stream(
         next_offset: u64,
         total_size: u64,
         content_type: String,
+        transcoded: bool,
         done: bool,
     }
 
@@ -397,6 +768,7 @@ fn chunk_track_stream(
         next_offset: offset,
         total_size,
         content_type,
+        transcoded,
         done: false,
     };
     let stream = stream::unfold(state, |mut state| async move {
@@ -408,6 +780,7 @@ fn chunk_track_stream(
                     data,
                     &state.content_type,
                     state.total_size,
+                    state.transcoded,
                     &mut state.next_offset,
                 );
                 return Some((Ok(chunk), state));
@@ -421,6 +794,7 @@ fn chunk_track_stream(
                     data,
                     &state.content_type,
                     state.total_size,
+                    state.transcoded,
                     &mut state.next_offset,
                 );
                 return Some((Ok(chunk), state));
@@ -443,6 +817,7 @@ fn make_chunk(
     data: Vec<u8>,
     content_type: &str,
     total_size: u64,
+    transcoded: bool,
     next_offset: &mut u64,
 ) -> TrackChunk {
     let offset = *next_offset;
@@ -452,7 +827,126 @@ fn make_chunk(
         content_type: content_type.to_string(),
         offset,
         total_size,
-        transcoded: false,
+        transcoded,
+    }
+}
+
+fn range_window(total_size: u64, offset: u64, length: u64) -> Result<(u64, u64), Status> {
+    if offset > total_size {
+        return Err(Status::out_of_range(format!(
+            "offset {offset} is past track size {total_size}"
+        )));
+    }
+    let available = total_size - offset;
+    let want = if length == 0 {
+        available
+    } else {
+        length.min(available)
+    };
+    Ok((offset, want))
+}
+
+async fn file_range_stream(
+    mut file: tokio::fs::File,
+    offset: u64,
+    length: u64,
+) -> Result<BlobStream, Status> {
+    file.seek(std::io::SeekFrom::Start(offset))
+        .await
+        .map_err(|error| Status::internal(format!("failed to seek cached transcode: {error}")))?;
+    let stream = stream::unfold((file, length), |(mut file, remaining)| async move {
+        if remaining == 0 {
+            return None;
+        }
+        let to_read = remaining.min(STREAM_CHUNK_SIZE as u64) as usize;
+        let mut buf = vec![0u8; to_read];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(buf), (file, remaining - n as u64)))
+            }
+            Err(error) => Some((Err(StorageError::Io(error)), (file, 0))),
+        }
+    });
+    Ok(Box::pin(stream))
+}
+
+fn ffmpeg_args(target: TranscodeTarget, input: &Path, output: &Path) -> Vec<OsString> {
+    vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-i".into(),
+        input.as_os_str().to_os_string(),
+        "-vn".into(),
+        "-map".into(),
+        "0:a:0".into(),
+        "-c:a".into(),
+        target.codec.into(),
+        "-b:a".into(),
+        format!("{}k", target.bitrate_kbps).into(),
+        "-f".into(),
+        target.container.into(),
+        output.as_os_str().to_os_string(),
+    ]
+}
+
+fn stderr_snippet(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "no stderr output".to_string();
+    }
+    let snippet: String = trimmed.chars().take(MAX_FFMPEG_STDERR_CHARS).collect();
+    if trimmed.chars().count() > MAX_FFMPEG_STDERR_CHARS {
+        format!("{snippet}...")
+    } else {
+        snippet
+    }
+}
+
+pub fn transcode_object_key(blob_hash: &str, target: TranscodeTarget) -> Result<String, String> {
+    if blob_hash.is_empty()
+        || blob_hash.len() > 128
+        || !blob_hash.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(format!(
+            "invalid blob hash for transcode cache: '{blob_hash}'"
+        ));
+    }
+    let key = format!(
+        "transcodes/{blob_hash}/{}.{}",
+        target.quality_code, target.extension
+    );
+    validate_object_key(&key).map_err(|error| error.to_string())?;
+    Ok(key)
+}
+
+pub fn transcode_cache_path(cache_root: &Path, object_key: &str) -> Result<PathBuf, StorageError> {
+    validate_object_key(object_key)?;
+    Ok(cache_root.join(object_key))
+}
+
+async fn remove_cache_object(cache_root: &Path, object_key: &str) {
+    let path = match transcode_cache_path(cache_root, object_key) {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(%error, %object_key, "invalid transcode cache object key");
+            return;
+        }
+    };
+    match tokio::fs::remove_file(&path).await {
+        Ok(()) => {
+            if let Some(parent) = path.parent() {
+                let _ = tokio::fs::remove_dir(parent).await;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(%error, %object_key, "failed to delete transcode cache file")
+        }
     }
 }
 
@@ -681,6 +1175,98 @@ mod tests {
         assert_eq!(
             validate_upload_meta(&too_big, 1024).unwrap_err().code(),
             tonic::Code::ResourceExhausted
+        );
+    }
+
+    #[test]
+    fn quality_mapping_covers_opus_and_aac_targets() {
+        let opus64 = TranscodeTarget::for_quality(StreamQuality::Opus64).unwrap();
+        assert_eq!(opus64.codec, "libopus");
+        assert_eq!(opus64.bitrate_kbps, 64);
+        assert_eq!(opus64.container, "ogg");
+        assert_eq!(opus64.extension, "ogg");
+        assert_eq!(opus64.content_type, "audio/ogg");
+        assert_eq!(opus64.quality_code, 2);
+
+        let opus96 = TranscodeTarget::for_quality(StreamQuality::Opus96).unwrap();
+        assert_eq!(opus96.bitrate_kbps, 96);
+        assert_eq!(opus96.content_type, "audio/ogg");
+
+        let opus128 = TranscodeTarget::for_quality(StreamQuality::Opus128).unwrap();
+        assert_eq!(opus128.bitrate_kbps, 128);
+        assert_eq!(opus128.codec, "libopus");
+        assert_eq!(opus128.container, "ogg");
+
+        let aac128 = TranscodeTarget::for_quality(StreamQuality::Aac128).unwrap();
+        assert_eq!(aac128.codec, "aac");
+        assert_eq!(aac128.bitrate_kbps, 128);
+        assert_eq!(aac128.container, "adts");
+        assert_eq!(aac128.extension, "aac");
+        assert_eq!(aac128.content_type, "audio/aac");
+
+        let aac192 = TranscodeTarget::for_quality(StreamQuality::Aac192).unwrap();
+        assert_eq!(aac192.bitrate_kbps, 192);
+        assert_eq!(aac192.content_type, "audio/aac");
+
+        assert!(TranscodeTarget::for_quality(StreamQuality::Unspecified).is_none());
+        assert!(TranscodeTarget::for_quality(StreamQuality::Original).is_none());
+    }
+
+    #[test]
+    fn ffmpeg_args_match_the_expected_opus_and_aac_commands() {
+        let opus = TranscodeTarget::for_quality(StreamQuality::Opus64).unwrap();
+        let args: Vec<String> = ffmpeg_args(opus, Path::new("/in.wav"), Path::new("/out.ogg"))
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let joined = args.join(" ");
+        assert!(joined.contains("-vn -map 0:a:0 -c:a libopus -b:a 64k -f ogg"));
+        assert!(joined.contains("-i /in.wav"));
+        assert!(joined.ends_with("/out.ogg"));
+
+        let aac = TranscodeTarget::for_quality(StreamQuality::Aac192).unwrap();
+        let args: Vec<String> = ffmpeg_args(aac, Path::new("/in.flac"), Path::new("/out.aac"))
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let joined = args.join(" ");
+        assert!(joined.contains("-vn -map 0:a:0 -c:a aac -b:a 192k -f adts"));
+        assert!(joined.contains("-i /in.flac"));
+        assert!(joined.ends_with("/out.aac"));
+    }
+
+    #[test]
+    fn transcode_cache_keys_and_paths_are_safe() {
+        let target = TranscodeTarget::for_quality(StreamQuality::Opus64).unwrap();
+        let hash = "ab".repeat(32);
+        let key = transcode_object_key(&hash, target).unwrap();
+        assert_eq!(key, format!("transcodes/{hash}/2.ogg"));
+        let root = Path::new("/var/cache/kopuzer");
+        assert_eq!(
+            transcode_cache_path(root, &key).unwrap(),
+            root.join(format!("transcodes/{hash}/2.ogg"))
+        );
+
+        assert!(transcode_object_key("", target).is_err());
+        assert!(transcode_object_key("../escape", target).is_err());
+        assert!(transcode_object_key("a/b", target).is_err());
+        assert!(transcode_object_key(&"a".repeat(129), target).is_err());
+
+        assert!(transcode_cache_path(root, "/etc/passwd").is_err());
+        assert!(transcode_cache_path(root, "transcodes/../escape").is_err());
+        assert!(transcode_cache_path(root, "transcodes/ab/file name").is_err());
+        assert!(transcode_cache_path(root, &key).is_ok());
+    }
+
+    #[test]
+    fn range_window_matches_stream_range_semantics() {
+        assert_eq!(range_window(100, 0, 0).unwrap(), (0, 100));
+        assert_eq!(range_window(100, 10, 20).unwrap(), (10, 20));
+        assert_eq!(range_window(100, 90, 50).unwrap(), (90, 10));
+        assert_eq!(range_window(100, 100, 0).unwrap(), (100, 0));
+        assert_eq!(
+            range_window(100, 101, 0).unwrap_err().code(),
+            tonic::Code::OutOfRange
         );
     }
 

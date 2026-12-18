@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -155,6 +155,17 @@ pub struct NewLockerTrack<'a> {
     pub size_bytes: i64,
     pub track_number: i32,
     pub explicit: bool,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct TranscodeCacheRow {
+    pub blob_hash: String,
+    pub quality: i16,
+    pub object_key: String,
+    pub size_bytes: i64,
+    pub content_type: String,
+    pub created_at: DateTime<Utc>,
+    pub last_accessed_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Error)]
@@ -1098,14 +1109,16 @@ impl Database {
     /// same content blocks on that row and, once it sees the row gone, writes
     /// the object again. Deleting after commit could remove that fresh object
     /// and leave the new track pointing at nothing. A failed object delete is
-    /// logged and only leaks storage. Returns whether a track was deleted and
-    /// the object key that was removed, if any.
+    /// logged and only leaks storage. Returns whether a track was deleted, the
+    /// object key that was removed, if any, and the keys of the blob's transcode
+    /// cache entries, which the caller removes after commit (a missing cache
+    /// file is regenerated on the next request).
     pub async fn delete_locker_track(
         &self,
         user_id: Uuid,
         track_id: Uuid,
         delete_blob: impl FnOnce(String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
-    ) -> Result<(bool, Option<String>), DbError> {
+    ) -> Result<(bool, Option<String>, Vec<String>), DbError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
             .bind(format!("locker:{user_id}"))
@@ -1121,7 +1134,7 @@ impl Database {
         .await?;
         let Some(blob_hash) = blob_hash else {
             tx.rollback().await?;
-            return Ok((false, None));
+            return Ok((false, None, Vec::new()));
         };
 
         let blob: Option<(String, i64)> = sqlx::query_as(
@@ -1132,9 +1145,16 @@ impl Database {
         .await?;
 
         let mut orphan_key = None;
+        let mut orphan_transcodes = Vec::new();
         if let Some((object_key, ref_count)) = blob
             && ref_count <= 0
         {
+            orphan_transcodes = sqlx::query_scalar(
+                "DELETE FROM transcode_cache WHERE blob_hash = $1 RETURNING object_key",
+            )
+            .bind(&blob_hash)
+            .fetch_all(&mut *tx)
+            .await?;
             sqlx::query("DELETE FROM locker_blobs WHERE hash = $1")
                 .bind(&blob_hash)
                 .execute(&mut *tx)
@@ -1146,7 +1166,173 @@ impl Database {
         }
 
         tx.commit().await?;
-        Ok((true, orphan_key))
+        Ok((true, orphan_key, orphan_transcodes))
+    }
+
+    /// Begins a transaction holding a transaction scoped advisory lock
+    /// identified by `lock_key`. The lock is released on commit or rollback,
+    /// which serializes work that shares the same key.
+    pub async fn begin_advisory_xact_lock(
+        &self,
+        lock_key: &str,
+    ) -> Result<Transaction<'static, Postgres>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+
+    pub async fn transcode_cache_get_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        blob_hash: &str,
+        quality: i16,
+    ) -> Result<Option<TranscodeCacheRow>, sqlx::Error> {
+        sqlx::query_as::<_, TranscodeCacheRow>(
+            r#"
+            SELECT blob_hash, quality, object_key, size_bytes, content_type,
+                   created_at, last_accessed_at
+            FROM transcode_cache
+            WHERE blob_hash = $1 AND quality = $2
+            "#,
+        )
+        .bind(blob_hash)
+        .bind(quality)
+        .fetch_optional(&mut **tx)
+        .await
+    }
+
+    pub async fn transcode_cache_get(
+        &self,
+        blob_hash: &str,
+        quality: i16,
+    ) -> Result<Option<TranscodeCacheRow>, DbError> {
+        let row = sqlx::query_as::<_, TranscodeCacheRow>(
+            r#"
+            SELECT blob_hash, quality, object_key, size_bytes, content_type,
+                   created_at, last_accessed_at
+            FROM transcode_cache
+            WHERE blob_hash = $1 AND quality = $2
+            "#,
+        )
+        .bind(blob_hash)
+        .bind(quality)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn transcode_cache_touch(
+        &self,
+        blob_hash: &str,
+        quality: i16,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE transcode_cache SET last_accessed_at = clock_timestamp() WHERE blob_hash = $1 AND quality = $2",
+        )
+        .bind(blob_hash)
+        .bind(quality)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn transcode_cache_touch_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        blob_hash: &str,
+        quality: i16,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE transcode_cache SET last_accessed_at = clock_timestamp() WHERE blob_hash = $1 AND quality = $2",
+        )
+        .bind(blob_hash)
+        .bind(quality)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn transcode_cache_upsert_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        blob_hash: &str,
+        quality: i16,
+        object_key: &str,
+        size_bytes: i64,
+        content_type: &str,
+    ) -> Result<TranscodeCacheRow, sqlx::Error> {
+        let row = sqlx::query_as::<_, TranscodeCacheRow>(
+            r#"
+            INSERT INTO transcode_cache (
+                blob_hash, quality, object_key, size_bytes, content_type,
+                created_at, last_accessed_at
+            )
+            VALUES ($1, $2, $3, $4, $5, NOW(), clock_timestamp())
+            ON CONFLICT (blob_hash, quality) DO UPDATE
+            SET object_key = EXCLUDED.object_key,
+                size_bytes = EXCLUDED.size_bytes,
+                content_type = EXCLUDED.content_type,
+                last_accessed_at = clock_timestamp()
+            RETURNING blob_hash, quality, object_key, size_bytes, content_type,
+                      created_at, last_accessed_at
+            "#,
+        )
+        .bind(blob_hash)
+        .bind(quality)
+        .bind(object_key)
+        .bind(size_bytes)
+        .bind(content_type)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(row)
+    }
+
+    /// Evicts least recently accessed transcode cache rows until the total
+    /// cached size no longer exceeds `max_bytes`. The row identified by
+    /// `keep_hash` and `keep_quality` is never evicted, so a single result
+    /// larger than the cap is still servable. Returns the deleted object keys
+    /// so the caller can remove their files after commit.
+    pub async fn transcode_cache_evict_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        max_bytes: u64,
+        keep_hash: &str,
+        keep_quality: i16,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        let total: i64 =
+            sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM transcode_cache")
+                .fetch_one(&mut **tx)
+                .await?;
+        let mut remaining = total.max(0) as u64;
+        if remaining <= max_bytes {
+            return Ok(Vec::new());
+        }
+        let candidates: Vec<(String, i16, String, i64)> = sqlx::query_as(
+            r#"
+            SELECT blob_hash, quality, object_key, size_bytes
+            FROM transcode_cache
+            WHERE NOT (blob_hash = $1 AND quality = $2)
+            ORDER BY last_accessed_at ASC, blob_hash ASC, quality ASC
+            "#,
+        )
+        .bind(keep_hash)
+        .bind(keep_quality)
+        .fetch_all(&mut **tx)
+        .await?;
+        let mut evicted = Vec::new();
+        for (blob_hash, quality, object_key, size_bytes) in candidates {
+            if remaining <= max_bytes {
+                break;
+            }
+            sqlx::query("DELETE FROM transcode_cache WHERE blob_hash = $1 AND quality = $2")
+                .bind(&blob_hash)
+                .bind(quality)
+                .execute(&mut **tx)
+                .await?;
+            remaining = remaining.saturating_sub(size_bytes.max(0) as u64);
+            evicted.push(object_key);
+        }
+        Ok(evicted)
     }
 
     pub async fn locker_usage(&self, user_id: Uuid) -> Result<(u64, u64), DbError> {
