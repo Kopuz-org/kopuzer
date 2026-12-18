@@ -222,12 +222,40 @@ Configuration is validated at startup: `s3` requires endpoint, bucket, access ke
 ### Listing and Streaming
 
 - `ListTracks` returns tracks newest first with a deterministic `(created_at DESC, id DESC)` order. `limit` defaults to `100` and is capped at `500`; `page_token` is an opaque base64 keyset cursor encoding the last track's timestamp and ID. Invalid tokens return `INVALID_ARGUMENT`.
-- `StreamTrack` serves `STREAM_QUALITY_UNSPECIFIED` and `STREAM_QUALITY_ORIGINAL` as the stored bytes with `transcoded = false`; the Opus/AAC qualities currently return `UNIMPLEMENTED`.
-- Byte ranges are supported via `offset` and `length` (`length = 0` streams to the end). `offset > size` returns `OUT_OF_RANGE`, while `offset == size` yields an empty stream. Chunks are emitted at most 64 KiB each with `content_type`, absolute `offset`, and `total_size`.
+- `StreamTrack` serves `STREAM_QUALITY_UNSPECIFIED` and `STREAM_QUALITY_ORIGINAL` as the stored bytes with `transcoded = false`. The Opus and AAC qualities are transcoded on demand and served with `transcoded = true`, the output `content_type`, and the transcoded `total_size`.
+- Byte ranges are supported via `offset` and `length` (`length = 0` streams to the end). `offset > size` returns `OUT_OF_RANGE`, while `offset == size` yields an empty stream. For transcoded qualities the range applies to the transcoded bytes. Chunks are emitted at most 64 KiB each with `content_type`, absolute `offset`, and `total_size`.
+
+### Server-Side Transcoding and Local Cache
+
+- Transcoding is performed with `ffmpeg` into a local cache under `TRANSCODE_CACHE_DIR` (default `<LOCKER_DATA_DIR>/transcodes`). Transcodes are never written to the locker blob store. Cache entries depend only on the source blob hash and quality, so users with identical blobs share entries.
+- Quality mapping:
+
+| Quality | Codec | Bitrate | Container | `content_type` | Extension |
+| ------- | ----- | ------- | --------- | -------------- | --------- |
+| `STREAM_QUALITY_OPUS_64` | `libopus` | `64k` | `ogg` | `audio/ogg` | `ogg` |
+| `STREAM_QUALITY_OPUS_96` | `libopus` | `96k` | `ogg` | `audio/ogg` | `ogg` |
+| `STREAM_QUALITY_OPUS_128` | `libopus` | `128k` | `ogg` | `audio/ogg` | `ogg` |
+| `STREAM_QUALITY_AAC_128` | `aac` | `128k` | `adts` | `audio/aac` | `aac` |
+| `STREAM_QUALITY_AAC_192` | `aac` | `192k` | `adts` | `audio/aac` | `aac` |
+
+- ffmpeg is invoked as `ffmpeg -vn -map 0:a:0 -c:a <codec> -b:a <k>k -f <container> <output>` against a temporary source file streamed to disk. The output is written to a temporary file in the cache directory and atomically renamed into place.
+- Cache metadata lives in the `transcode_cache` table keyed by `(blob_hash, quality)` and stores the relative `object_key` (`transcodes/<hash>/<quality>.<ext>`), `size_bytes`, `content_type`, and access timestamps. Cache hits verify that the file still exists and matches the recorded size, then update `last_accessed_at`.
+- Concurrent misses for the same `(blob_hash, quality)` serialize on a PostgreSQL transaction-scoped advisory lock (`pg_advisory_xact_lock`), so only one ffmpeg run executes while the others read the resulting cache entry. Temporary input and output files are removed on every error path.
+- After inserting an entry, least recently accessed entries are evicted in the same transaction until the total cached size is at most `TRANSCODE_CACHE_MAX_BYTES`; evicted files are removed best-effort after commit.
+- Deleting the last track that references a blob removes its blob row, which cascades `transcode_cache` rows, and the server removes the corresponding cache files.
+- Errors: `TRANSCODE_ENABLED=false` returns `FAILED_PRECONDITION` (`transcoding is disabled`). A missing or failing ffmpeg returns `FAILED_PRECONDITION` or `INTERNAL` with the spawn error or an stderr snippet. Timeouts return `INTERNAL`.
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `TRANSCODE_ENABLED` | `true` | Enable on-demand transcoding |
+| `FFMPEG_PATH` | `ffmpeg` | ffmpeg executable path |
+| `TRANSCODE_CACHE_DIR` | `<LOCKER_DATA_DIR>/transcodes` | Local transcode cache root |
+| `TRANSCODE_CACHE_MAX_BYTES` | `10737418240` (10 GiB) | Cache size cap, must be > 0 |
+| `TRANSCODE_TIMEOUT_SECS` | `120` | Per-transcode timeout, minimum 1 |
 
 ## 9. Data Model & Redis Keyspace
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql` and `20261218000002_music_locker.sql`)
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `20261218000002_music_locker.sql`, and `20261218000009_transcode_cache.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -241,6 +269,7 @@ Configuration is validated at startup: `s3` requires endpoint, bucket, access ke
 | `jam_rooms` | `id UUID` | Unique `invite_code` | Persistent Jam room metadata and JSONB playback/queue state |
 | `locker_blobs` | `hash TEXT` | Unique object per hash, `ref_count` | Global content-addressed locker blob metadata |
 | `locker_tracks` | `id UUID` | Index `(user_id, created_at DESC, id DESC)`, index `blob_hash` | Per-user music locker tracks referencing `locker_blobs` |
+| `transcode_cache` | `(blob_hash, quality)` | FK to `locker_blobs(hash)` with `ON DELETE CASCADE`, index `last_accessed_at` | Local transcoded output metadata keyed by source blob and stream quality |
 
 ### Redis Keyspace & Pub/Sub Channels
 
@@ -269,12 +298,15 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_sync_ops_pushed_total`
   - `kopuzer_locker_uploads_total`
   - `kopuzer_locker_bytes_uploaded_total`
+  - `kopuzer_transcode_cache_hits_total`
+  - `kopuzer_transcode_cache_misses_total`
+  - `kopuzer_transcode_errors_total`
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 
 ## 11. Deployment & Operations
 
-- **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`.
-- **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources). The music locker uses a local volume by default; S3/MinIO is optional and enabled with `LOCKER_STORAGE_BACKEND=s3` plus the `LOCKER_S3_*` variables.
+- **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`. The runtime image installs `ffmpeg` so locker transcoding works out of the box.
+- **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources). The music locker uses a local volume by default; S3/MinIO is optional and enabled with `LOCKER_STORAGE_BACKEND=s3` plus the `LOCKER_S3_*` variables. The transcode cache shares the locker volume and is configured with the `TRANSCODE_*` variables.
 - **Kubernetes Helm Chart (`charts/kopuzer`):** Non-root `readOnlyRootFilesystem` pods, separate gRPC (`appProtocol: grpc`) and HTTP Ingress support, `existingSecret` support for Vault/ExternalSecrets, `/healthz` + `/readyz` probes, optional HPA, and optional Prometheus Operator `ServiceMonitor`.
 - **Graceful shutdown:** Handles `SIGINT` and `SIGTERM`, draining both Tonic gRPC and Axum HTTP servers and flushing any active OpenTelemetry span batch before process exit.

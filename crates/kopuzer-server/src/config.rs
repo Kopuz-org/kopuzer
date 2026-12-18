@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -97,6 +97,50 @@ pub struct LockerConfig {
     pub max_track_bytes: u64,
     pub quota_bytes: u64,
     pub s3: Option<LockerS3Config>,
+    pub transcode: TranscodeConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscodeConfig {
+    pub enabled: bool,
+    pub ffmpeg_path: String,
+    pub cache_dir: PathBuf,
+    pub cache_max_bytes: u64,
+    pub timeout: Duration,
+}
+
+impl TranscodeConfig {
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>, data_dir: &Path) -> Result<Self> {
+        let enabled = bool_lookup(&lookup, "TRANSCODE_ENABLED", true);
+        let ffmpeg_path = lookup("FFMPEG_PATH")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "ffmpeg".to_string());
+        let cache_dir = lookup("TRANSCODE_CACHE_DIR")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("transcodes"));
+        let cache_max_bytes = parse_u64_lookup(
+            &lookup,
+            "TRANSCODE_CACHE_MAX_BYTES",
+            10 * 1024 * 1024 * 1024,
+        )?;
+        if cache_max_bytes == 0 {
+            bail!("TRANSCODE_CACHE_MAX_BYTES must be greater than 0");
+        }
+        let timeout_secs = parse_u64_lookup(&lookup, "TRANSCODE_TIMEOUT_SECS", 120)?;
+        if timeout_secs < 1 {
+            bail!("TRANSCODE_TIMEOUT_SECS must be at least 1");
+        }
+        Ok(Self {
+            enabled,
+            ffmpeg_path,
+            cache_dir,
+            cache_max_bytes,
+            timeout: Duration::from_secs(timeout_secs),
+        })
+    }
 }
 
 impl LockerConfig {
@@ -173,6 +217,8 @@ impl LockerConfig {
             }
         };
 
+        let transcode = TranscodeConfig::from_lookup(&lookup, &data_dir)?;
+
         Ok(Self {
             backend,
             data_dir,
@@ -180,6 +226,7 @@ impl LockerConfig {
             max_track_bytes,
             quota_bytes,
             s3,
+            transcode,
         })
     }
 }
@@ -369,6 +416,42 @@ mod tests {
         assert_eq!(cfg.quota_bytes, 10 * 1024 * 1024 * 1024);
         assert_eq!(cfg.max_track_bytes, 512 * 1024 * 1024);
         assert!(cfg.s3.is_none());
+        assert!(cfg.transcode.enabled);
+        assert_eq!(cfg.transcode.ffmpeg_path, "ffmpeg");
+        assert_eq!(
+            cfg.transcode.cache_dir,
+            PathBuf::from("./data/locker/transcodes")
+        );
+        assert_eq!(cfg.transcode.cache_max_bytes, 10 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.transcode.timeout, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn transcode_config_parses_overrides_and_validates_limits() {
+        let cfg = locker_from(&[
+            ("LOCKER_DATA_DIR", "/srv/locker"),
+            ("TRANSCODE_ENABLED", "false"),
+            ("FFMPEG_PATH", "/usr/local/bin/ffmpeg"),
+            ("TRANSCODE_CACHE_MAX_BYTES", "12345"),
+            ("TRANSCODE_TIMEOUT_SECS", "5"),
+        ])
+        .unwrap();
+        assert!(!cfg.transcode.enabled);
+        assert_eq!(cfg.transcode.ffmpeg_path, "/usr/local/bin/ffmpeg");
+        assert_eq!(
+            cfg.transcode.cache_dir,
+            PathBuf::from("/srv/locker/transcodes")
+        );
+        assert_eq!(cfg.transcode.cache_max_bytes, 12345);
+        assert_eq!(cfg.transcode.timeout, Duration::from_secs(5));
+
+        let cfg = locker_from(&[("TRANSCODE_CACHE_DIR", "/var/cache/kopuzer")]).unwrap();
+        assert_eq!(cfg.transcode.cache_dir, PathBuf::from("/var/cache/kopuzer"));
+
+        assert!(locker_from(&[("TRANSCODE_CACHE_MAX_BYTES", "0")]).is_err());
+        assert!(locker_from(&[("TRANSCODE_CACHE_MAX_BYTES", "lots")]).is_err());
+        assert!(locker_from(&[("TRANSCODE_TIMEOUT_SECS", "0")]).is_err());
+        assert!(locker_from(&[("TRANSCODE_TIMEOUT_SECS", "nope")]).is_err());
     }
 
     #[test]

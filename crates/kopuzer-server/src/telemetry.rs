@@ -35,6 +35,9 @@ pub struct Metrics {
     pub sync_ops_pushed_total: IntCounter,
     pub locker_uploads_total: IntCounter,
     pub locker_bytes_uploaded_total: IntCounter,
+    pub transcode_cache_hits_total: IntCounter,
+    pub transcode_cache_misses_total: IntCounter,
+    pub transcode_errors_total: IntCounter,
     pub active_device_tunnels: IntGauge,
     pub active_jam_members: IntGauge,
 }
@@ -71,6 +74,18 @@ impl Metrics {
             "kopuzer_locker_bytes_uploaded_total",
             "Total bytes received by music locker uploads",
         )?;
+        let transcode_cache_hits_total = IntCounter::new(
+            "kopuzer_transcode_cache_hits_total",
+            "Total music locker transcode requests served from the local cache",
+        )?;
+        let transcode_cache_misses_total = IntCounter::new(
+            "kopuzer_transcode_cache_misses_total",
+            "Total music locker transcode requests that required running ffmpeg",
+        )?;
+        let transcode_errors_total = IntCounter::new(
+            "kopuzer_transcode_errors_total",
+            "Total failed music locker transcode attempts",
+        )?;
         let active_jam_members = IntGauge::new(
             "kopuzer_active_jam_members",
             "Currently connected Jam room listeners",
@@ -82,6 +97,9 @@ impl Metrics {
         registry.register(Box::new(sync_ops_pushed_total.clone()))?;
         registry.register(Box::new(locker_uploads_total.clone()))?;
         registry.register(Box::new(locker_bytes_uploaded_total.clone()))?;
+        registry.register(Box::new(transcode_cache_hits_total.clone()))?;
+        registry.register(Box::new(transcode_cache_misses_total.clone()))?;
+        registry.register(Box::new(transcode_errors_total.clone()))?;
         registry.register(Box::new(active_device_tunnels.clone()))?;
         registry.register(Box::new(active_jam_members.clone()))?;
 
@@ -93,6 +111,9 @@ impl Metrics {
             sync_ops_pushed_total,
             locker_uploads_total,
             locker_bytes_uploaded_total,
+            transcode_cache_hits_total,
+            transcode_cache_misses_total,
+            transcode_errors_total,
             active_device_tunnels,
             active_jam_members,
         })
