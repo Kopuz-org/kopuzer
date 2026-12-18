@@ -5,6 +5,7 @@ use kopuzer_proto::FILE_DESCRIPTOR_SET;
 use kopuzer_proto::v1::auth_service_server::AuthServiceServer;
 use kopuzer_proto::v1::backup_service_server::BackupServiceServer;
 use kopuzer_proto::v1::jam_service_server::JamServiceServer;
+use kopuzer_proto::v1::pairing_service_server::PairingServiceServer;
 use kopuzer_proto::v1::remote_control_service_server::RemoteControlServiceServer;
 use kopuzer_proto::v1::scrobble_service_server::ScrobbleServiceServer;
 use kopuzer_proto::v1::sync_service_server::SyncServiceServer;
@@ -18,6 +19,7 @@ use kopuzer_server::grpc::AppState;
 use kopuzer_server::grpc::auth::AuthGrpc;
 use kopuzer_server::grpc::backup::BackupGrpc;
 use kopuzer_server::grpc::jam::JamGrpc;
+use kopuzer_server::grpc::pairing::PairingGrpc;
 use kopuzer_server::grpc::remote::RemoteGrpc;
 use kopuzer_server::grpc::scrobble::ScrobbleGrpc;
 use kopuzer_server::grpc::sync::SyncGrpc;
@@ -37,6 +39,7 @@ async fn main() -> Result<()> {
         passkeys_enabled = config.passkey.enabled,
         rate_limit_attempts = config.rate_limit.max_login_attempts,
         rate_limit_cooldown_secs = config.rate_limit.cooldown_secs,
+        pairing_ttl_secs = config.pairing.ttl.as_secs(),
         "starting kopuzer"
     );
 
@@ -99,6 +102,9 @@ async fn main() -> Result<()> {
         .set_serving::<JamServiceServer<JamGrpc>>()
         .await;
     health_reporter
+        .set_serving::<PairingServiceServer<PairingGrpc>>()
+        .await;
+    health_reporter
         .set_serving::<BackupServiceServer<BackupGrpc>>()
         .await;
     health_reporter
@@ -120,6 +126,7 @@ async fn main() -> Result<()> {
             state.clone(),
         )))
         .add_service(JamServiceServer::new(JamGrpc::new(state.clone())))
+        .add_service(PairingServiceServer::new(PairingGrpc::new(state.clone())))
         .add_service(
             // tonic decodes at most 4 MiB by default; a backup may be up to
             // BACKUP_MAX_BYTES of ciphertext plus its envelope.

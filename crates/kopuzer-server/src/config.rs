@@ -14,6 +14,7 @@ pub struct Config {
     pub rate_limit: RateLimitConfig,
     pub oauth: OAuthConfig,
     pub passkey: PasskeyConfig,
+    pub pairing: PairingConfig,
     pub backup: BackupConfig,
     pub telemetry: TelemetryConfig,
     pub scrobble: ScrobbleConfig,
@@ -71,6 +72,12 @@ pub struct PasskeyConfig {
     pub rp_id: String,
     pub rp_origin: String,
     pub rp_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PairingConfig {
+    /// How long a pairing session, token, and short code remain valid.
+    pub ttl: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +200,9 @@ impl Config {
                 rp_id: env_or("WEBAUTHN_RP_ID", "localhost"),
                 rp_origin: env_or("WEBAUTHN_RP_ORIGIN", "http://localhost:8080"),
                 rp_name: env_or("WEBAUTHN_RP_NAME", "Kopuz"),
+            },
+            pairing: PairingConfig {
+                ttl: Duration::from_secs(u64_env("PAIRING_TTL_SECS", 120).max(30)),
             },
             backup: BackupConfig {
                 max_bytes: usize_env("BACKUP_MAX_BYTES", 64 * 1024 * 1024),
