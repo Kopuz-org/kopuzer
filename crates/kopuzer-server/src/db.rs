@@ -1,5 +1,8 @@
 //! PostgreSQL persistence layer for `kopuzer`.
 
+use std::future::Future;
+use std::pin::Pin;
+
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -120,6 +123,48 @@ pub struct SyncSnapshotRow {
     pub nonce: Vec<u8>,
     pub key_version: i32,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct LockerTrackRow {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub blob_hash: String,
+    pub object_key: String,
+    pub filename: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub content_type: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub track_number: i32,
+    pub explicit: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewLockerTrack<'a> {
+    pub blob_hash: &'a str,
+    pub object_key: &'a str,
+    pub filename: &'a str,
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub album: &'a str,
+    pub content_type: &'a str,
+    pub size_bytes: i64,
+    pub track_number: i32,
+    pub explicit: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum LockerCommitError {
+    #[error("quota exceeded")]
+    QuotaExceeded { used_bytes: u64, quota_bytes: u64 },
+    #[error("blob storage error: {0}")]
+    Storage(String),
+    #[error("database error: {0}")]
+    Sqlx(#[from] sqlx::Error),
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -861,6 +906,257 @@ impl Database {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Commits a locker upload under a per-user advisory lock: checks quota
+    /// against the user's distinct referenced blobs, reuses an existing blob
+    /// row for the hash, and otherwise calls `upload_blob` while holding the
+    /// transaction so the stored object and its reference appear together.
+    pub async fn create_locker_track(
+        &self,
+        user_id: Uuid,
+        new_track: &NewLockerTrack<'_>,
+        quota_bytes: u64,
+        upload_blob: impl FnOnce(String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
+    ) -> Result<LockerTrackRow, LockerCommitError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(format!("locker:{user_id}"))
+            .execute(&mut *tx)
+            .await?;
+
+        let existing_blob: Option<String> =
+            sqlx::query_scalar("SELECT hash FROM locker_blobs WHERE hash = $1 FOR UPDATE")
+                .bind(new_track.blob_hash)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+        let already_referenced: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM locker_tracks WHERE user_id = $1 AND blob_hash = $2)",
+        )
+        .bind(user_id)
+        .bind(new_track.blob_hash)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let used_bytes: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(SUM(size_bytes), 0)::BIGINT
+            FROM locker_blobs
+            WHERE hash IN (SELECT blob_hash FROM locker_tracks WHERE user_id = $1)
+            "#,
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let used_bytes = used_bytes.max(0) as u64;
+        let additional = if already_referenced {
+            0
+        } else {
+            new_track.size_bytes.max(0) as u64
+        };
+        if used_bytes.saturating_add(additional) > quota_bytes {
+            tx.rollback().await?;
+            return Err(LockerCommitError::QuotaExceeded {
+                used_bytes,
+                quota_bytes,
+            });
+        }
+
+        if existing_blob.is_some() {
+            sqlx::query("UPDATE locker_blobs SET ref_count = ref_count + 1 WHERE hash = $1")
+                .bind(new_track.blob_hash)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            upload_blob(new_track.object_key.to_string())
+                .await
+                .map_err(LockerCommitError::Storage)?;
+            sqlx::query(
+                r#"
+                INSERT INTO locker_blobs (hash, object_key, size_bytes, ref_count)
+                VALUES ($1, $2, $3, 1)
+                ON CONFLICT (hash) DO UPDATE
+                SET ref_count = locker_blobs.ref_count + 1
+                "#,
+            )
+            .bind(new_track.blob_hash)
+            .bind(new_track.object_key)
+            .bind(new_track.size_bytes)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let row = sqlx::query_as::<_, LockerTrackRow>(
+            r#"
+            WITH inserted AS (
+                INSERT INTO locker_tracks (
+                    id, user_id, blob_hash, filename, title, artist, album,
+                    content_type, size_bytes, sha256, track_number, explicit
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $3, $10, $11)
+                RETURNING id, user_id, blob_hash, filename, title, artist, album,
+                          content_type, size_bytes, sha256, track_number, explicit, created_at
+            )
+            SELECT inserted.id, inserted.user_id, inserted.blob_hash, b.object_key,
+                   inserted.filename, inserted.title, inserted.artist, inserted.album,
+                   inserted.content_type, inserted.size_bytes, inserted.sha256,
+                   inserted.track_number, inserted.explicit, inserted.created_at
+            FROM inserted
+            JOIN locker_blobs b ON b.hash = inserted.blob_hash
+            "#,
+        )
+        .bind(Uuid::new_v4())
+        .bind(user_id)
+        .bind(new_track.blob_hash)
+        .bind(new_track.filename)
+        .bind(new_track.title)
+        .bind(new_track.artist)
+        .bind(new_track.album)
+        .bind(new_track.content_type)
+        .bind(new_track.size_bytes)
+        .bind(new_track.track_number)
+        .bind(new_track.explicit)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn list_locker_tracks(
+        &self,
+        user_id: Uuid,
+        limit: i64,
+        cursor: Option<(DateTime<Utc>, Uuid)>,
+    ) -> Result<Vec<LockerTrackRow>, DbError> {
+        let rows = if let Some((created_at, id)) = cursor {
+            sqlx::query_as::<_, LockerTrackRow>(
+                r#"
+                SELECT t.id, t.user_id, t.blob_hash, b.object_key, t.filename, t.title,
+                       t.artist, t.album, t.content_type, t.size_bytes, t.sha256,
+                       t.track_number, t.explicit, t.created_at
+                FROM locker_tracks t
+                JOIN locker_blobs b ON b.hash = t.blob_hash
+                WHERE t.user_id = $1 AND (t.created_at, t.id) < ($2, $3)
+                ORDER BY t.created_at DESC, t.id DESC
+                LIMIT $4
+                "#,
+            )
+            .bind(user_id)
+            .bind(created_at)
+            .bind(id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query_as::<_, LockerTrackRow>(
+                r#"
+                SELECT t.id, t.user_id, t.blob_hash, b.object_key, t.filename, t.title,
+                       t.artist, t.album, t.content_type, t.size_bytes, t.sha256,
+                       t.track_number, t.explicit, t.created_at
+                FROM locker_tracks t
+                JOIN locker_blobs b ON b.hash = t.blob_hash
+                WHERE t.user_id = $1
+                ORDER BY t.created_at DESC, t.id DESC
+                LIMIT $2
+                "#,
+            )
+            .bind(user_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows)
+    }
+
+    pub async fn get_locker_track(
+        &self,
+        user_id: Uuid,
+        track_id: Uuid,
+    ) -> Result<Option<LockerTrackRow>, DbError> {
+        let row = sqlx::query_as::<_, LockerTrackRow>(
+            r#"
+            SELECT t.id, t.user_id, t.blob_hash, b.object_key, t.filename, t.title,
+                   t.artist, t.album, t.content_type, t.size_bytes, t.sha256,
+                   t.track_number, t.explicit, t.created_at
+            FROM locker_tracks t
+            JOIN locker_blobs b ON b.hash = t.blob_hash
+            WHERE t.user_id = $1 AND t.id = $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(track_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Deletes a track owned by `user_id`. Returns `(found, orphaned_object_key)`
+    /// where the key is set when the blob's reference count reached zero and the
+    /// blob row has been removed.
+    pub async fn delete_locker_track(
+        &self,
+        user_id: Uuid,
+        track_id: Uuid,
+    ) -> Result<(bool, Option<String>), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(format!("locker:{user_id}"))
+            .execute(&mut *tx)
+            .await?;
+
+        let blob_hash: Option<String> = sqlx::query_scalar(
+            "DELETE FROM locker_tracks WHERE id = $1 AND user_id = $2 RETURNING blob_hash",
+        )
+        .bind(track_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(blob_hash) = blob_hash else {
+            tx.rollback().await?;
+            return Ok((false, None));
+        };
+
+        let blob: Option<(String, i64)> = sqlx::query_as(
+            "UPDATE locker_blobs SET ref_count = ref_count - 1 WHERE hash = $1 RETURNING object_key, ref_count",
+        )
+        .bind(&blob_hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let mut orphan_key = None;
+        if let Some((object_key, ref_count)) = blob
+            && ref_count <= 0
+        {
+            sqlx::query("DELETE FROM locker_blobs WHERE hash = $1")
+                .bind(&blob_hash)
+                .execute(&mut *tx)
+                .await?;
+            orphan_key = Some(object_key);
+        }
+
+        tx.commit().await?;
+        Ok((true, orphan_key))
+    }
+
+    pub async fn locker_usage(&self, user_id: Uuid) -> Result<(u64, u64), DbError> {
+        let used_bytes: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(SUM(size_bytes), 0)::BIGINT
+            FROM locker_blobs
+            WHERE hash IN (SELECT DISTINCT blob_hash FROM locker_tracks WHERE user_id = $1)
+            "#,
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let track_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM locker_tracks WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok((used_bytes.max(0) as u64, track_count.max(0) as u64))
     }
 }
 

@@ -11,8 +11,10 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam)
+      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Locker)
       - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks)
+    volumes:
+      - locker_data:/var/lib/kopuzer/locker
     environment:
       KOPUZER_GRPC_ADDR: 0.0.0.0:50051
       KOPUZER_HTTP_ADDR: 0.0.0.0:8080
@@ -38,6 +40,18 @@ services:
       WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-localhost}
       WEBAUTHN_RP_ORIGIN: ${WEBAUTHN_RP_ORIGIN:-http://localhost:8080}
       WEBAUTHN_RP_NAME: ${WEBAUTHN_RP_NAME:-Kopuz}
+      # Music locker: local volume by default; set LOCKER_STORAGE_BACKEND=s3 for S3/MinIO (optional)
+      LOCKER_STORAGE_BACKEND: ${LOCKER_STORAGE_BACKEND:-local}
+      LOCKER_DATA_DIR: ${LOCKER_DATA_DIR:-/var/lib/kopuzer/locker}
+      LOCKER_TMP_DIR: ${LOCKER_TMP_DIR:-/var/lib/kopuzer/locker/tmp}
+      LOCKER_MAX_TRACK_BYTES: ${LOCKER_MAX_TRACK_BYTES:-536870912}
+      LOCKER_QUOTA_BYTES: ${LOCKER_QUOTA_BYTES:-10737418240}
+      LOCKER_S3_ENDPOINT: ${LOCKER_S3_ENDPOINT:-}
+      LOCKER_S3_BUCKET: ${LOCKER_S3_BUCKET:-}
+      LOCKER_S3_REGION: ${LOCKER_S3_REGION:-us-east-1}
+      LOCKER_S3_ACCESS_KEY: ${LOCKER_S3_ACCESS_KEY:-}
+      LOCKER_S3_SECRET_KEY: ${LOCKER_S3_SECRET_KEY:-}
+      LOCKER_S3_PATH_STYLE: ${LOCKER_S3_PATH_STYLE:-true}
       # Telemetry (default OFF; enable with OTEL_ENABLED=true and `--profile telemetry`)
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
@@ -117,3 +131,4 @@ volumes:
   postgres_data:
   redis_data:
   grafana_data:
+  locker_data:

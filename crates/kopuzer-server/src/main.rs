@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use kopuzer_proto::FILE_DESCRIPTOR_SET;
 use kopuzer_proto::v1::auth_service_server::AuthServiceServer;
 use kopuzer_proto::v1::jam_service_server::JamServiceServer;
+use kopuzer_proto::v1::locker_service_server::LockerServiceServer;
 use kopuzer_proto::v1::remote_control_service_server::RemoteControlServiceServer;
 use kopuzer_proto::v1::sync_service_server::SyncServiceServer;
 use tonic::transport::Server;
@@ -15,8 +16,10 @@ use kopuzer_server::db::Database;
 use kopuzer_server::grpc::AppState;
 use kopuzer_server::grpc::auth::AuthGrpc;
 use kopuzer_server::grpc::jam::JamGrpc;
+use kopuzer_server::grpc::locker::LockerGrpc;
 use kopuzer_server::grpc::remote::RemoteGrpc;
 use kopuzer_server::grpc::sync::SyncGrpc;
+use kopuzer_server::locker::Locker;
 use kopuzer_server::redis_store::RedisStore;
 use kopuzer_server::telemetry::Metrics;
 
@@ -43,6 +46,7 @@ async fn main() -> Result<()> {
     let oauth = OAuthVerifier::new(config.oauth.clone())?;
     let passkeys = PasskeyService::new(&config.passkey)?;
     let metrics = Arc::new(Metrics::new()?);
+    let locker = Locker::new(db.clone(), &config.locker, Arc::clone(&metrics))?;
 
     let state = AppState {
         config: Arc::clone(&config),
@@ -50,6 +54,7 @@ async fn main() -> Result<()> {
         redis,
         oauth,
         passkeys,
+        locker,
         metrics,
     };
 
@@ -65,6 +70,9 @@ async fn main() -> Result<()> {
         .await;
     health_reporter
         .set_serving::<JamServiceServer<JamGrpc>>()
+        .await;
+    health_reporter
+        .set_serving::<LockerServiceServer<LockerGrpc>>()
         .await;
 
     let reflection = tonic_reflection::server::Builder::configure()
@@ -82,6 +90,7 @@ async fn main() -> Result<()> {
             state.clone(),
         )))
         .add_service(JamServiceServer::new(JamGrpc::new(state.clone())))
+        .add_service(LockerServiceServer::new(LockerGrpc::new(state.clone())))
         .serve_with_shutdown(config.grpc_addr, shutdown_signal());
 
     let http_router = kopuzer_server::http::router(state);

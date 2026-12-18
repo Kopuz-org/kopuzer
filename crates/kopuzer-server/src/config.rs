@@ -1,7 +1,8 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -14,6 +15,7 @@ pub struct Config {
     pub rate_limit: RateLimitConfig,
     pub oauth: OAuthConfig,
     pub passkey: PasskeyConfig,
+    pub locker: LockerConfig,
     pub telemetry: TelemetryConfig,
 }
 
@@ -69,6 +71,117 @@ pub struct PasskeyConfig {
     pub rp_id: String,
     pub rp_origin: String,
     pub rp_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockerStorageBackend {
+    Local,
+    S3,
+}
+
+#[derive(Debug, Clone)]
+pub struct LockerS3Config {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub path_style: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LockerConfig {
+    pub backend: LockerStorageBackend,
+    pub data_dir: PathBuf,
+    pub tmp_dir: PathBuf,
+    pub max_track_bytes: u64,
+    pub quota_bytes: u64,
+    pub s3: Option<LockerS3Config>,
+}
+
+impl LockerConfig {
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let backend = match lookup("LOCKER_STORAGE_BACKEND")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .as_deref()
+            .unwrap_or("local")
+        {
+            "local" | "filesystem" | "fs" => LockerStorageBackend::Local,
+            "s3" | "minio" => LockerStorageBackend::S3,
+            other => bail!("invalid LOCKER_STORAGE_BACKEND '{other}' (expected local or s3)"),
+        };
+
+        let data_dir = PathBuf::from(
+            lookup("LOCKER_DATA_DIR")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "./data/locker".to_string()),
+        );
+        let tmp_dir = lookup("LOCKER_TMP_DIR")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("tmp"));
+
+        let quota_bytes = parse_u64_lookup(&lookup, "LOCKER_QUOTA_BYTES", 10 * 1024 * 1024 * 1024)?;
+        if quota_bytes == 0 {
+            bail!("LOCKER_QUOTA_BYTES must be greater than 0");
+        }
+        let max_track_bytes =
+            parse_u64_lookup(&lookup, "LOCKER_MAX_TRACK_BYTES", 512 * 1024 * 1024)?;
+        if max_track_bytes == 0 {
+            bail!("LOCKER_MAX_TRACK_BYTES must be greater than 0");
+        }
+
+        let s3 = match backend {
+            LockerStorageBackend::Local => None,
+            LockerStorageBackend::S3 => {
+                let required = |key: &str| -> Result<String> {
+                    lookup(key)
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .with_context(|| {
+                            format!("{key} is required when LOCKER_STORAGE_BACKEND=s3")
+                        })
+                };
+                let endpoint = required("LOCKER_S3_ENDPOINT")?;
+                let parsed = url::Url::parse(&endpoint)
+                    .with_context(|| format!("invalid LOCKER_S3_ENDPOINT '{endpoint}'"))?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    bail!("LOCKER_S3_ENDPOINT must use http or https");
+                }
+                let bucket = required("LOCKER_S3_BUCKET")?;
+                if bucket.contains('/') {
+                    bail!("LOCKER_S3_BUCKET must not contain '/'");
+                }
+                Some(LockerS3Config {
+                    endpoint: endpoint.trim_end_matches('/').to_string(),
+                    bucket,
+                    region: lookup("LOCKER_S3_REGION")
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| "us-east-1".to_string()),
+                    access_key: required("LOCKER_S3_ACCESS_KEY")?,
+                    secret_key: required("LOCKER_S3_SECRET_KEY")?,
+                    path_style: bool_lookup(&lookup, "LOCKER_S3_PATH_STYLE", true),
+                })
+            }
+        };
+
+        Ok(Self {
+            backend,
+            data_dir,
+            tmp_dir,
+            max_track_bytes,
+            quota_bytes,
+            s3,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +262,7 @@ impl Config {
                 rp_origin: env_or("WEBAUTHN_RP_ORIGIN", "http://localhost:8080"),
                 rp_name: env_or("WEBAUTHN_RP_NAME", "Kopuz"),
             },
+            locker: LockerConfig::from_env()?,
             telemetry: TelemetryConfig {
                 otel_enabled,
                 otlp_endpoint: env_or("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317"),
@@ -205,4 +319,93 @@ fn u32_env(key: &str, default: u32) -> u32 {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default)
+}
+
+fn parse_u64_lookup(
+    lookup: &impl Fn(&str) -> Option<String>,
+    key: &str,
+    default: u64,
+) -> Result<u64> {
+    match lookup(key)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => raw
+            .parse::<u64>()
+            .with_context(|| format!("invalid {key} '{raw}' (expected a non-negative integer)")),
+        None => Ok(default),
+    }
+}
+
+fn bool_lookup(lookup: &impl Fn(&str) -> Option<String>, key: &str, default: bool) -> bool {
+    match lookup(key) {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        None => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn locker_from(pairs: &[(&str, &str)]) -> Result<LockerConfig> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        LockerConfig::from_lookup(|key| map.get(key).cloned())
+    }
+
+    #[test]
+    fn locker_defaults_are_local_with_sane_limits() {
+        let cfg = locker_from(&[]).unwrap();
+        assert_eq!(cfg.backend, LockerStorageBackend::Local);
+        assert_eq!(cfg.data_dir, PathBuf::from("./data/locker"));
+        assert_eq!(cfg.tmp_dir, PathBuf::from("./data/locker/tmp"));
+        assert_eq!(cfg.quota_bytes, 10 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.max_track_bytes, 512 * 1024 * 1024);
+        assert!(cfg.s3.is_none());
+    }
+
+    #[test]
+    fn locker_rejects_zero_or_invalid_limits() {
+        assert!(locker_from(&[("LOCKER_QUOTA_BYTES", "0")]).is_err());
+        assert!(locker_from(&[("LOCKER_MAX_TRACK_BYTES", "0")]).is_err());
+        assert!(locker_from(&[("LOCKER_QUOTA_BYTES", "lots")]).is_err());
+    }
+
+    #[test]
+    fn locker_s3_requires_endpoint_bucket_and_keys() {
+        assert!(locker_from(&[("LOCKER_STORAGE_BACKEND", "s3")]).is_err());
+        let cfg = locker_from(&[
+            ("LOCKER_STORAGE_BACKEND", "s3"),
+            ("LOCKER_S3_ENDPOINT", "http://minio:9000/"),
+            ("LOCKER_S3_BUCKET", "kopuzer"),
+            ("LOCKER_S3_ACCESS_KEY", "key"),
+            ("LOCKER_S3_SECRET_KEY", "secret"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.backend, LockerStorageBackend::S3);
+        let s3 = cfg.s3.unwrap();
+        assert_eq!(s3.endpoint, "http://minio:9000");
+        assert_eq!(s3.region, "us-east-1");
+        assert!(s3.path_style);
+        assert!(locker_from(&[("LOCKER_STORAGE_BACKEND", "gcs")]).is_err());
+    }
+
+    #[test]
+    fn locker_tmp_dir_defaults_inside_custom_data_dir() {
+        let cfg = locker_from(&[("LOCKER_DATA_DIR", "/var/lib/kopuzer/locker")]).unwrap();
+        assert_eq!(cfg.tmp_dir, PathBuf::from("/var/lib/kopuzer/locker/tmp"));
+        let cfg = locker_from(&[
+            ("LOCKER_DATA_DIR", "/var/lib/kopuzer/locker"),
+            ("LOCKER_TMP_DIR", "/tmp/kopuzer"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.tmp_dir, PathBuf::from("/tmp/kopuzer"));
+    }
 }

@@ -33,6 +33,8 @@ pub struct Metrics {
     pub auth_failures_total: IntCounter,
     pub rate_limit_blocks_total: IntCounter,
     pub sync_ops_pushed_total: IntCounter,
+    pub locker_uploads_total: IntCounter,
+    pub locker_bytes_uploaded_total: IntCounter,
     pub active_device_tunnels: IntGauge,
     pub active_jam_members: IntGauge,
 }
@@ -61,6 +63,14 @@ impl Metrics {
             "kopuzer_active_device_tunnels",
             "Currently connected remote-control device streams",
         )?;
+        let locker_uploads_total = IntCounter::new(
+            "kopuzer_locker_uploads_total",
+            "Total music locker tracks committed",
+        )?;
+        let locker_bytes_uploaded_total = IntCounter::new(
+            "kopuzer_locker_bytes_uploaded_total",
+            "Total bytes received by music locker uploads",
+        )?;
         let active_jam_members = IntGauge::new(
             "kopuzer_active_jam_members",
             "Currently connected Jam room listeners",
@@ -70,6 +80,8 @@ impl Metrics {
         registry.register(Box::new(auth_failures_total.clone()))?;
         registry.register(Box::new(rate_limit_blocks_total.clone()))?;
         registry.register(Box::new(sync_ops_pushed_total.clone()))?;
+        registry.register(Box::new(locker_uploads_total.clone()))?;
+        registry.register(Box::new(locker_bytes_uploaded_total.clone()))?;
         registry.register(Box::new(active_device_tunnels.clone()))?;
         registry.register(Box::new(active_jam_members.clone()))?;
 
@@ -79,6 +91,8 @@ impl Metrics {
             auth_failures_total,
             rate_limit_blocks_total,
             sync_ops_pushed_total,
+            locker_uploads_total,
+            locker_bytes_uploaded_total,
             active_device_tunnels,
             active_jam_members,
         })
