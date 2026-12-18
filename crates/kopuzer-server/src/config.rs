@@ -4,6 +4,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+/// Smallest periodic rescan interval accepted when one is configured. Larger
+/// values are used as given; `0` disables the periodic task.
+pub const MIN_SELF_HOST_RESCAN_INTERVAL_SECS: u64 = 60;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub grpc_addr: SocketAddr,
@@ -17,8 +21,58 @@ pub struct Config {
     pub passkey: PasskeyConfig,
     pub locker: LockerConfig,
     pub family: FamilyConfig,
+    pub stats: StatsConfig,
+    pub social: SocialConfig,
+    pub pairing: PairingConfig,
+    pub backup: BackupConfig,
     pub telemetry: TelemetryConfig,
+    pub web_player_enabled: bool,
+    pub web_player_allowed_origins: Vec<String>,
+    pub metadata: MetadataConfig,
+    pub self_host: SelfHostConfig,
     pub scrobble: ScrobbleConfig,
+}
+
+/// Optional self-host music library settings. When `music_dir` is unset or
+/// empty, `LibraryService` RPCs fail with `FAILED_PRECONDITION`.
+#[derive(Debug, Clone, Default)]
+pub struct SelfHostConfig {
+    pub music_dir: Option<PathBuf>,
+    pub scan_on_startup: bool,
+    pub rescan_interval_secs: u64,
+}
+
+impl SelfHostConfig {
+    pub fn from_env() -> Self {
+        let music_dir = opt_env("SELF_HOST_MUSIC_DIR").map(PathBuf::from);
+        Self {
+            music_dir,
+            scan_on_startup: bool_env("SELF_HOST_SCAN_ON_STARTUP", true),
+            rescan_interval_secs: normalize_self_host_rescan_interval(u64_env(
+                "SELF_HOST_RESCAN_INTERVAL_SECS",
+                0,
+            )),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.music_dir.is_some()
+    }
+}
+
+pub(crate) fn normalize_self_host_rescan_interval(raw: u64) -> u64 {
+    if raw == 0 {
+        0
+    } else {
+        raw.max(MIN_SELF_HOST_RESCAN_INTERVAL_SECS)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StatsConfig {
+    /// Lifetime of public recap share links, in seconds. Defaults to 30 days
+    /// and is clamped to at least 60 seconds.
+    pub recap_share_ttl_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +295,56 @@ impl LockerConfig {
     }
 }
 
+#[cfg(test)]
+impl LockerConfig {
+    pub(crate) fn for_test() -> Self {
+        let data_dir =
+            std::env::temp_dir().join(format!("kopuzer-locker-test-{}", uuid::Uuid::new_v4()));
+        let cache_dir = data_dir.join("transcodes");
+        Self {
+            backend: LockerStorageBackend::Local,
+            tmp_dir: data_dir.join("tmp"),
+            data_dir,
+            max_track_bytes: 512 * 1024 * 1024,
+            quota_bytes: 10 * 1024 * 1024 * 1024,
+            s3: None,
+            transcode: TranscodeConfig {
+                enabled: true,
+                ffmpeg_path: "ffmpeg".to_string(),
+                cache_dir,
+                cache_max_bytes: 10 * 1024 * 1024 * 1024,
+                timeout: Duration::from_secs(120),
+                max_concurrent: 2,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SocialConfig {
+    /// How long a now-playing row stays visible after its last update.
+    pub now_playing_ttl_secs: u64,
+    /// Default lifetime used when CreatePlaylistShare sends expires_in_secs = 0.
+    pub playlist_share_ttl_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PairingConfig {
+    /// How long a pairing session, token, and short code remain valid.
+    pub ttl: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupConfig {
+    /// Maximum accepted ciphertext size for one encrypted backup.
+    pub max_bytes: usize,
+    /// Number of newest backups kept per (user, device).
+    pub max_per_device: i64,
+    /// Number of backups kept per user across all devices. Retention is per
+    /// device, so without this a caller could keep adding device ids.
+    pub max_per_user: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct FamilyConfig {
     pub max_members: u32,
@@ -290,6 +394,20 @@ pub struct TelemetryConfig {
     pub service_name: String,
     pub prometheus_metrics_enabled: bool,
     pub json_logs: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MetadataConfig {
+    /// When false, `MetadataService` RPCs return `FAILED_PRECONDITION` and make
+    /// no outbound requests to upstream providers.
+    pub enabled: bool,
+    pub lrclib_base_url: String,
+    pub coverart_base_url: String,
+    pub musicbrainz_base_url: String,
+    pub user_agent: String,
+    pub http_timeout: Duration,
+    pub positive_ttl: Duration,
+    pub negative_ttl: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +511,21 @@ impl Config {
             },
             locker: LockerConfig::from_env()?,
             family: FamilyConfig::from_env()?,
+            stats: StatsConfig {
+                recap_share_ttl_secs: u64_env("RECAP_SHARE_TTL_SECS", 30 * 24 * 3600).max(60),
+            },
+            social: SocialConfig {
+                now_playing_ttl_secs: u64_env("SOCIAL_NOW_PLAYING_TTL_SECS", 600),
+                playlist_share_ttl_secs: u64_env("PLAYLIST_SHARE_TTL_SECS", 90 * 24 * 60 * 60),
+            },
+            pairing: PairingConfig {
+                ttl: Duration::from_secs(u64_env("PAIRING_TTL_SECS", 120).max(30)),
+            },
+            backup: BackupConfig {
+                max_bytes: usize_env("BACKUP_MAX_BYTES", 64 * 1024 * 1024),
+                max_per_device: i64_env("BACKUP_MAX_PER_DEVICE", 5).max(1),
+                max_per_user: i64_env("BACKUP_MAX_PER_USER", 20).max(1),
+            },
             telemetry: TelemetryConfig {
                 otel_enabled,
                 otlp_endpoint: env_or("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317"),
@@ -400,6 +533,31 @@ impl Config {
                 prometheus_metrics_enabled: bool_env("PROMETHEUS_METRICS_ENABLED", otel_enabled),
                 json_logs: bool_env("LOG_JSON", false),
             },
+            web_player_enabled: bool_env("WEB_PLAYER_ENABLED", true),
+            web_player_allowed_origins: parse_allowed_origins(&env_or(
+                "WEB_PLAYER_ALLOWED_ORIGINS",
+                "*",
+            )),
+            metadata: MetadataConfig {
+                enabled: bool_env("METADATA_CACHE_ENABLED", true),
+                lrclib_base_url: base_url_env("LRCLIB_BASE_URL", "https://lrclib.net"),
+                coverart_base_url: base_url_env("COVERART_BASE_URL", "https://coverartarchive.org"),
+                musicbrainz_base_url: base_url_env(
+                    "MUSICBRAINZ_BASE_URL",
+                    "https://musicbrainz.org",
+                ),
+                user_agent: env_or(
+                    "METADATA_USER_AGENT",
+                    "kopuzer/0.1.0 (https://github.com/Kopuz-org/kopuzer)",
+                ),
+                http_timeout: Duration::from_secs(u64_env("METADATA_HTTP_TIMEOUT_SECS", 10)),
+                positive_ttl: Duration::from_secs(u64_env(
+                    "METADATA_POSITIVE_TTL_SECS",
+                    7 * 24 * 3600,
+                )),
+                negative_ttl: Duration::from_secs(u64_env("METADATA_NEGATIVE_TTL_SECS", 3600)),
+            },
+            self_host: SelfHostConfig::from_env(),
             scrobble: ScrobbleConfig {
                 enabled: bool_env("SCROBBLE_RELAY_ENABLED", true),
                 lastfm_api_key: env_or("LASTFM_API_KEY", ""),
@@ -417,6 +575,18 @@ impl Config {
             },
         })
     }
+}
+
+fn parse_allowed_origins(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn base_url_env(key: &str, default: &str) -> String {
+    env_or(key, default).trim_end_matches('/').to_string()
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -460,6 +630,20 @@ fn u64_env(key: &str, default: u64) -> u64 {
 }
 
 fn u32_env(key: &str, default: u32) -> u32 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn usize_env(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn i64_env(key: &str, default: i64) -> i64 {
     std::env::var(key)
         .ok()
         .and_then(|v| v.trim().parse().ok())
@@ -608,5 +792,15 @@ mod tests {
         assert!(family_from(&[("FAMILY_INVITE_TTL_SECS", "59")]).is_err());
         assert!(family_from(&[("FAMILY_INVITE_TTL_SECS", "60")]).is_ok());
         assert!(family_from(&[("FAMILY_MAX_MEMBERS", "many")]).is_err());
+    }
+
+    #[test]
+    fn parses_comma_separated_origins() {
+        assert_eq!(parse_allowed_origins("*"), vec!["*"]);
+        assert_eq!(
+            parse_allowed_origins(" https://app.kopuz.app , http://localhost:8080 ,,"),
+            vec!["https://app.kopuz.app", "http://localhost:8080"]
+        );
+        assert!(parse_allowed_origins("   ").is_empty());
     }
 }

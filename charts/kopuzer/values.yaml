@@ -112,6 +112,12 @@ config:
     otlpEndpoint: http://otel-collector.observability.svc.cluster.local:4317
     serviceName: kopuzer
     prometheusMetricsEnabled: false
+  # Optional self-host music library. Set musicDir to a path inside the pod that
+  # you mount read-only (for example a PVC or hostPath); empty disables it.
+  selfHost:
+    musicDir: ""
+    scanOnStartup: true
+    rescanIntervalSecs: 0
 
 # Secret values used when `existingSecret` is empty.
 secrets:

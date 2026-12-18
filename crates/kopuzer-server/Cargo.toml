@@ -19,6 +19,7 @@ tokio = { workspace = true }
 tokio-stream = { workspace = true }
 futures-util = { workspace = true }
 tonic = { workspace = true }
+tonic-web = { workspace = true }
 tonic-reflection = { workspace = true }
 tonic-health = { workspace = true }
 prost = { workspace = true }
@@ -51,3 +52,4 @@ opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 prometheus = { workspace = true }
 url = { workspace = true }
+lofty = { workspace = true }

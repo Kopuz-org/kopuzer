@@ -4,19 +4,24 @@ This document specifies the system architecture, wire contracts, security bounda
 
 ## 1. System Overview & Goals
 
-Kopuzer provides seven capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
+Kopuzer provides ten capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
 
 1. **End-to-End Encrypted State Sync (`SyncService`):** Lossless synchronization of listening logs, favorites, playlists, playlist folders, settings, and queue handoff snapshots across desktop and mobile devices, even when devices are never online simultaneously.
 2. **Anywhere Remote Control (`RemoteControlService`):** Encrypted bidirectional command relay between a user's online Kopuz daemons over any network (Wi-Fi or cellular) without NAT traversal or port forwarding.
 3. **Listen-Together Jam Rooms (`JamService`):** Real-time shared listening rooms with server-authoritative playback clocks and portable cross-backend track descriptors.
 4. **Music Locker (`LockerService`):** Per-user private uploads of audio files stored in S3/MinIO (or a local filesystem backend for development) and streamed to any of the user's devices with range requests, content-hash deduplication, and per-user quotas.
 5. **Family & Household Accounts (`FamilyService`):** Shared household libraries on top of the music locker or self-host mode, with separate member profiles, roles, single-use invites, opt-in locker sharing, and optional parental controls.
-5. **Opt-in Scrobble Relay (`ScrobbleService`):** Optional server-side forwarding of plaintext listens to Last.fm and ListenBrainz with queued retries, so offline devices do not lose scrobbles and service tokens live in one place.
+6. **Shared Metadata Cache (`MetadataService`):** Server-side caching of public lyrics, cover art, and MusicBrainz recording metadata so devices share one copy and stay within upstream rate limits.
+7. **Opt-in Listening Stats and Recaps (`StatsService`):** Users who explicitly opt in can record plaintext listen metadata and fetch monthly/yearly recaps, top artists, tracks, and albums, plus expiring public share cards.
+8. **Opt-In Social Features (`SocialService`):** Friends, profile discovery, friend-only now-playing presence, encrypted playlist share links, and public Jam room discovery. Nothing is shared unless the user explicitly enables it.
+9. **Self-Host Music Library (`LibraryService`):** Optional scanning and streaming of a local music folder for NAS and home-server deployments, sharing the same accounts, devices, and sync state as the rest of Kopuzer.
+10. **Opt-in Scrobble Relay (`ScrobbleService`):** Optional server-side forwarding of plaintext listens to Last.fm and ListenBrainz with queued retries, so offline devices do not lose scrobbles and service tokens live in one place.
 
 ### Design Principles
 
 - **Stateless application replicas:** All durable state lives in PostgreSQL; all ephemeral challenges, IP rate limits, presence TTLs, and cross-replica fanout live in Redis. Any number of `kopuzer` pods can run behind a gRPC load balancer.
-- **Zero-knowledge sync and remote control:** Sync operations, snapshots, playback state summaries, and remote control commands are opaque AEAD ciphertexts (`ciphertext`, `nonce`, `key_version`). The server never sees plaintext playlists, listening history, or track titles outside explicit Jam rooms and users who opt in to the scrobble relay.
+- **Zero-knowledge sync and remote control:** Sync operations, snapshots, playback state summaries, and remote control commands are opaque AEAD ciphertexts (`ciphertext`, `nonce`, `key_version`). The server never sees plaintext playlists, listening history, or track titles outside explicit Jam rooms, metadata cache lookups, the opt-in `StatsService` listening stats flow (`RecordListens`), and users who opt in to the scrobble relay. Sync itself stays end-to-end encrypted even when listening stats or the scrobble relay are enabled.
+- **Shared public catalog cache:** Lyrics, cover art, and MusicBrainz metadata are public catalog data. Cached entries live in PostgreSQL and are shared by all authenticated users.
 - **Opt-in observability:** OpenTelemetry OTLP exporting and Prometheus metrics are disabled by default (`OTEL_ENABLED=false`, `PROMETHEUS_METRICS_ENABLED=false`) so minimal self-hosted deployments incur zero telemetry overhead.
 
 ## 2. High-Level Topology
@@ -25,12 +30,13 @@ Kopuzer provides seven capabilities that benefit from an always-on, horizontally
 flowchart LR
     Desktop["Kopuz Desktop"] -->|gRPC HTTP/2 :50051| Ingress["Ingress / Load Balancer (TLS)"]
     Mobile["Kopuz Mobile"] -->|gRPC HTTP/2 :50051| Ingress
-    Browser["OAuth Browser Callback"] -->|HTTPS :8080| Ingress
+    Browser["Web Player + gRPC-web (HTTP/1.1) :8080 / :50051"] --> Ingress
+    OAuthBrowser["OAuth Browser Callback"] -->|HTTPS :8080| Ingress
 
     Ingress --> Pod1["kopuzer Pod 1"]
     Ingress --> Pod2["kopuzer Pod N"]
 
-    Pod1 --> PG[("PostgreSQL 17\nUsers, Identities, Passkeys,\nSync Ops, Snapshots, Jam Rooms")]
+    Pod1 --> PG[("PostgreSQL 17\nUsers, Identities, Passkeys,\nSync Ops, Snapshots, Jam Rooms,\nMetadata Cache, Library Tracks, Backups")]
     Pod2 --> PG
 
     Pod1 --> Redis[("Redis 7\nIP Rate Limits, Challenges,\nPresence TTLs, Pub/Sub Fanout")]
@@ -51,8 +57,8 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `LockerService`, `FamilyService`, `ScrobbleService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
-| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`) |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC + HTTP/1.1 gRPC-web | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LockerService`, `FamilyService`, `MetadataService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1`, and gRPC-web browser access |
+| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page), public `/recap/{token}` and `/recap/{token}.svg` share cards, and the web player static assets (`/`, `/app.js`, `/styles.css`, `/favicon.ico`) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
 
@@ -63,11 +69,30 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `AuthService` | `RegisterWithPassword`, `LoginWithPassword`, `BeginOauth`, `CompleteOauth`, `BeginPasskeyLogin`, `FinishPasskeyLogin`, `RefreshToken`, `Logout` | Unary | Public (rate-limited on login) |
 | `AuthService` | `BeginPasskeyRegistration`, `FinishPasskeyRegistration`, `ListPasskeys`, `DeletePasskey`, `GetProfile`, `RegisterDevice`, `ListDevices`, `RevokeDevice` | Unary | Bearer JWT |
 | `SyncService` | `PushOps`, `PullOps`, `PutSnapshot`, `GetSnapshot`, `WatchOps` | Server stream (`WatchOps`) | Bearer JWT |
+| `BackupService` | `UploadBackup`, `ListBackups`, `GetBackup`, `DeleteBackup` | Unary | Bearer JWT |
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
-| `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
+| `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream`, `SendJamFrame`, `WatchJamRoom` | Bidi stream (`JamStream`), server stream (`WatchJamRoom`) | Bearer JWT |
 | `LockerService` | `UploadTrack`, `ListTracks`, `GetTrack`, `DeleteTrack`, `StreamTrack`, `GetUsage` | Client stream (`UploadTrack`), server stream (`StreamTrack`) | Bearer JWT |
 | `FamilyService` | `CreateFamily`, `GetFamily`, `UpdateFamily`, `DeleteFamily`, `CreateInvite`, `JoinFamily`, `LeaveFamily`, `RemoveMember`, `UpdateMember`, `SetParentalControls`, `GetParentalControls`, `ListFamilyTracks`, `StreamFamilyTrack` | Server stream (`StreamFamilyTrack`) | Bearer JWT |
+| `MetadataService` | `GetLyrics`, `GetCoverArt`, `GetTrackMetadata` | Unary | Bearer JWT |
+| `LibraryService` | `ListTracks`, `GetTrack`, `StreamTrack`, `Rescan`, `GetStats` | Server stream (`StreamTrack`) | Bearer JWT |
+| `PairingService` | `CreatePairingSession`, `GetPairingSession`, `CompletePairing` | Unary | Bearer JWT (session owner) |
+| `PairingService` | `SubmitNewDevice`, `FetchPairingResult` | Unary | Pairing bearer token or short code |
+| `SocialService` | `GetPrivacySettings`, `UpdatePrivacySettings`, `SearchProfiles`, `SendFriendRequest`, `RespondFriendRequest`, `RemoveFriend`, `ListFriends`, `ListFriendRequests`, `UpdateNowPlaying`, `GetNowPlaying`, `CreatePlaylistShare`, `RevokePlaylistShare`, `ListPublicJamRooms` | Unary | Bearer JWT |
+| `SocialService` | `GetPlaylistShare` | Unary | Public by share token |
 | `ScrobbleService` | `GetSettings`, `UpdateSettings`, `SubmitScrobbles`, `ListScrobbleQueue`, `RetryScrobbles` | Unary | Bearer JWT |
+| `StatsService` | `GetSettings`, `UpdateSettings`, `RecordListens`, `GetRecap`, `CreateRecapShare`, `DeleteRecapShare` | Unary | Bearer JWT |
+
+### Web Player, gRPC-web & CORS
+
+The server hosts a dependency-free browser client from the HTTP listener (`/`, `/app.js`, `/styles.css`, `/favicon.ico`) and exposes the same API over gRPC-web on the gRPC listener via `tonic-web`. The Tonic server enables HTTP/1.1 alongside HTTP/2 so existing native clients, health checks, and reflection keep working unchanged.
+
+- `WEB_PLAYER_ENABLED` (default `true`) controls whether the static web routes respond. When disabled they return `404`; the gRPC-web layer remains active.
+- `WEB_PLAYER_ALLOWED_ORIGINS` is a comma-separated CORS allowlist (default `*`). Methods `GET`, `POST`, `OPTIONS` are allowed with the gRPC-web headers (`content-type`, `authorization`, `x-grpc-web`, `x-user-agent`, `grpc-timeout`) and exposed trailer headers (`grpc-status`, `grpc-message`, `grpc-status-details-bin`).
+- The web client authenticates with bearer access tokens kept in `sessionStorage`, refreshes expired tokens once through `RefreshToken`, and never uses cookies. TLS terminates at the ingress in production; browser apps served over HTTPS must call an HTTPS gRPC-web endpoint.
+- Static responses carry a strict `Content-Security-Policy` allowing only self-hosted scripts/styles and `blob:` media, plus `Cache-Control: no-cache`.
+- The browser uses the unary/server-streaming Jam RPCs `SendJamFrame` and `WatchJamRoom` because gRPC-web does not support bidirectional streams. Playback controls, queue mutations, presence, policy enforcement, and clock synchronization match `JamStream`. Locker (`LockerService`), self-hosted library (`LibraryService`), and public room discovery (`SocialService`) calls are made by method path and show an unavailable notice when those optional services are not registered.
+- The web player UI supports login/register, Locker and self-host library playback through streamed `StreamTrack` chunks, online device listing with pre-encrypted remote command relay, and Jam room creation, joining, queue/playback control, and clock ping display.
 
 ## 4. Authentication & Security Architecture
 
@@ -129,6 +154,18 @@ Applied to `RegisterWithPassword`, `LoginWithPassword`, `CompleteOauth`, `BeginP
 - **Reset on success:** Any successful login immediately runs `DEL kopuzer:auth:login_fail:{ip}`, clearing the counter for that IP.
 - **Fail-closed:** If Redis is unreachable during a rate-limit check, authentication fails closed with `UNAVAILABLE`.
 
+### 4.6 QR / Short-Code Device Pairing (`PairingService`)
+
+Getting the account key onto a new phone no longer requires copying the long recovery code. A signed-in desktop creates a short-lived pairing session and the new device picks up the encrypted key through the hub:
+
+1. The authenticated desktop calls `CreatePairingSession`. The hub returns `session_id`, an unguessable `pairing_token` (32 random bytes, base64url), an 8-character `pairing_code` from the unambiguous alphabet `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`, and a `qr_payload` of the form `kopuz://pair?session=<session_id>&token=<pairing_token>`. TTL comes from `PAIRING_TTL_SECS` (default `120s`, minimum `30s`). Per-user creation is rate-limited to 30 sessions per 60 seconds.
+2. The unauthenticated new device calls `SubmitNewDevice` with either the token or the short code plus `device_name`, `device_platform`, and its `public_key` bytes. Validation caps field sizes and requires a non-empty public key. Retrying with the same data is idempotent; a different key cannot overwrite an already submitted session. Valid sessions move from `waiting_for_device` to `device_ready`.
+3. The desktop polls `GetPairingSession` (owner only) to observe status, expiry, and the new device's public key, name, and platform.
+4. The desktop encrypts the account key for the new device's public key and calls `CompletePairing` with `ciphertext`, `nonce`, and `key_version`. The hub checks session ownership and `device_ready` status, caps ciphertext at 64 KiB and nonce at 64 bytes, and stores only the opaque sealed bytes. Sessions move to `completed` and cannot be overwritten.
+5. The new device calls `FetchPairingResult` with its bearer token. Polling before completion returns the current status without consuming anything; a `completed` result returns `ciphertext`, `nonce`, `key_version`, `user_id`, and `session_id` once and atomically deletes the session and its token/code lookup keys so the bearer token cannot be replayed.
+
+**Security notes:** The hub never sees the plaintext account key or device private key, only the routing metadata and ciphertext sealed for the new device's public key. Owner RPCs enforce that the JWT `sub` matches the session `user_id`; other users receive `NOT_FOUND`. Non-owner responses omit the new device public key. Session state transitions and single-use result consumption run as Redis Lua scripts so concurrent replicas cannot race. The pairing code is case-insensitive on input but only normalized uppercase alphabet characters are accepted. Expired sessions are reported as `expired` at read time.
+
 ## 5. E2EE Cross-Device State Sync (`SyncService`)
 
 ### Zero-Knowledge Contract
@@ -157,6 +194,15 @@ The complete versioned JSON schemas, encryption constraints, merge rules, limits
 
 The portable profile (sources without credentials, themes, layout, playback and lyrics settings, Marketplace plugins) is one snapshot of kind `gpui-profile-v1`, restored on first contact and overwritten when it changes locally.
 
+### Encrypted Full Backups (`BackupService`)
+
+`BackupService` lets a device upload an opaque E2EE backup of its whole library database and settings and restore it on a new install, using the same account key as sync. The server stores only ciphertext and never decrypts backup payloads.
+
+- `UploadBackup(device_id, label, schema_version, ciphertext, nonce, key_version)`: `device_id` follows the same binding rule as sync writes (empty uses the token device, a different claimed device returns `PERMISSION_DENIED`, and an empty token device accepts the claimed one). Ciphertext must be 1 byte to `BACKUP_MAX_BYTES` (default 64 MiB), the nonce at most 64 bytes, the label at most 128 bytes, and `key_version` at least 1. Retention keeps the newest `BACKUP_MAX_PER_DEVICE` (default 5, minimum 1) backups per `(user_id, device_id)` and deletes older rows in the same transaction as the insert. Because a token without a device may claim any `device_id`, a user may also hold at most `BACKUP_MAX_PER_USER` (default 20) backups in total; an upload that would exceed it after per-device trimming stores nothing and returns `RESOURCE_EXHAUSTED`. The `BackupService` accepts gRPC messages up to `BACKUP_MAX_BYTES` plus 64 KiB.
+- `ListBackups(device_id)`: Returns metadata newest first, optionally filtered to one device.
+- `GetBackup(id)`: Returns `found`, metadata, ciphertext, and nonce, enforcing ownership.
+- `DeleteBackup(id)`: Deletes a backup owned by the caller, returning `NOT_FOUND` otherwise.
+
 ## 6. Anywhere Remote Control (`RemoteControlService`)
 
 1. Each online Kopuz daemon opens a bidirectional `ConnectDevice` gRPC stream and sends `DeviceHello { device_id, name, platform, public_key }`.
@@ -170,8 +216,8 @@ The portable profile (sources without credentials, themes, layout, playback and 
 
 ### Room Lifecycle & Authorization
 
-- `CreateRoom` persists a room in `jam_rooms` with a 6-character uppercase invite code drawn from an unambiguous 32-character alphabet (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`).
-- `JoinRoom` resolves the invite code case-insensitively and returns the current `JamRoom` snapshot.
+- `CreateRoom` persists a room in `jam_rooms` with a 6-character uppercase invite code drawn from an unambiguous 32-character alphabet (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`). Rooms are private by default (`jam_rooms.is_public = FALSE`); `CreateRoomRequest.is_public` opts a room into public discovery.
+- `JoinRoom` resolves the invite code case-insensitively and returns the current `JamRoom` snapshot. Public rooms are still joined with the invite code; `ListPublicJamRooms` only advertises them to authenticated users.
 - `JamControlPolicy` is enforced server-side on every mutation frame:
   - `HOST_TRANSPORT_SHARED_QUEUE` (default): Host controls playback (`SetPlayback`) and removals; any member may `Enqueue`.
   - `EVERYONE`: Any room member may control playback, enqueue, and remove tracks.
@@ -180,6 +226,7 @@ The portable profile (sources without credentials, themes, layout, playback and 
 ### Clock Synchronization & Drift Control
 
 - Every `JamSetPlayback` stamps `anchor_server_ms = Utc::now().timestamp_millis()` and increments `rev` before persisting to PostgreSQL and publishing to Redis channel `kopuzer:jam:{room_id}`.
+- `SendJamFrame` applies `JamClientFrame` payloads through the same policy checks as `JamStream` and returns `JamFrameAck`; `WatchJamRoom` registers presence, sends an initial room snapshot, and forwards live broadcasts until the client disconnects. Playback and queue frames are accepted only from a device that currently has `WatchJamRoom` or `JamStream` open for the room as the same user; otherwise the call fails with `FAILED_PRECONDITION`. A `JamClockPing` needs no presence and its `JamClockPong` is returned in `JamFrameAck.clock_pong` to the sender only, so browser clients compute RTT and clock offset without a Redis round trip or fan-out to other members.
 - Clients measure clock offset against the hub via `JamClockPing` -> `JamClockPong { client_sent_ms, server_received_ms, server_sent_ms }`:
   - `rtt = client_received_ms - client_sent_ms`
   - `offset = ((server_received_ms - client_sent_ms) + (server_sent_ms - client_received_ms)) / 2`
@@ -302,7 +349,120 @@ Households share a music library across separate Kopuz profiles. Every RPC requi
 | `FAMILY_MAX_MEMBERS` | `12` | Maximum members per family, minimum `2` |
 | `FAMILY_INVITE_TTL_SECS` | `86400` | Invite lifetime in seconds, minimum `60` |
 
-## 10. Opt-in Scrobble Relay (`ScrobbleService`)
+## 10. Shared Metadata Cache (`MetadataService`)
+
+`MetadataService` is a shared, server-side cache in front of three public catalog providers. Every RPC requires a Bearer JWT (`AppState::authenticate`), validates that search keys are present and bounded in length (text fields at most 512 bytes, MBIDs at most 128 bytes, ISRCs at most 32 bytes), and returns `INVALID_ARGUMENT` on bad input. When `METADATA_CACHE_ENABLED=false`, RPCs return `FAILED_PRECONDITION` after authentication and make no outbound requests.
+
+### Upstream Providers
+
+| RPC | Provider | Upstream Request | Notes |
+| --- | -------- | ---------------- | ----- |
+| `GetLyrics` | LRCLIB (`LRCLIB_BASE_URL`, default `https://lrclib.net`) | `GET /api/get?track_name=...&artist_name=...&album_name=...&duration=...` | Duration is sent in seconds (`duration_ms / 1000`). `syncedLyrics` is parsed from LRC timestamps into `LyricLine` entries; `plainLyrics` populates `plain_lyrics` and is derived from synced lines when absent. Upstream 404 or empty lyrics returns `found=false`. |
+| `GetCoverArt` | Cover Art Archive (`COVERART_BASE_URL`, default `https://coverartarchive.org`) | `GET /release/{release_id}/front-{size}` | `size` defaults to `500` and accepts `250`, `500`, or `1200`. Redirects are followed (up to 10). Only `image/*` content types are accepted, with a 10 MiB body cap. When `release_id` is missing, the release is resolved through MusicBrainz recording metadata using `recording_id` (or title/artist search) and each returned release ID is tried in order. |
+| `GetTrackMetadata` | MusicBrainz (`MUSICBRAINZ_BASE_URL`, default `https://musicbrainz.org`) | `GET /ws/2/recording/{mbid}?fmt=json&inc=releases+artist-credits` or `GET /ws/2/recording?query=...&fmt=json&limit=1` | Parses title, artist credit, first release album and album artist, release IDs, duration, and ISRC. MusicBrainz requests are globally rate limited to at most 1 request per second per replica and send `METADATA_USER_AGENT` (default `kopuzer/0.1.0 (https://github.com/Kopuz-org/kopuzer)`). |
+
+All upstream HTTP calls use `METADATA_HTTP_TIMEOUT_SECS` (default `10`). Network failures, timeouts, and non-404 upstream HTTP errors return gRPC `UNAVAILABLE` and are not cached. Malformed upstream payloads, unexpected non-image cover responses, and oversized bodies return `INTERNAL` and are not cached. Upstream 404s are cached as negative entries.
+
+### Cache Storage, Keys, and TTLs
+
+Cached entries live in PostgreSQL table `metadata_cache` (`cache_key TEXT PRIMARY KEY`, `kind`, `payload BYTEA`, `content_type`, `provider`, `source_url`, `found`, `fetched_at`, `expires_at`) and are shared across all users. Payloads are self-contained encoded protobuf messages; cover rows also store the image content type. Fresh rows with `expires_at > NOW()` are served with `from_cache=true`, including negative entries (`found=false`, `from_cache=true`). Expired rows are ignored and deleted on read; when `METADATA_ENABLED` is on, an hourly task also deletes every expired row so keys that are never requested again do not accumulate.
+
+Cache keys are namespaced by kind and normalized (trimmed, case-folded, whitespace-collapsed) query:
+
+| Kind | Key format |
+| ---- | ---------- |
+| Lyrics | `lyrics:<sha256(length-prefixed normalized title, artist, album, duration_ms, recording_id)>` |
+| Cover art | `cover:<release_id>:<size>`, or `cover:recording:<recording_id>:<size>` / `cover:search:<sha256>:<size>` when no release ID is supplied |
+| Track metadata | `meta:<recording_id>`, `meta:isrc:<isrc>`, or `meta:search:<sha256 of normalized title/artist>` |
+
+`METADATA_POSITIVE_TTL_SECS` (default `604800`, 7 days) applies to found results and `METADATA_NEGATIVE_TTL_SECS` (default `3600`, 1 hour) applies to negative markers. Writes use `INSERT ... ON CONFLICT DO UPDATE`, so concurrent misses for the same key are safe: duplicate upstream fetches may occur (single-flight coalescing is not implemented), but each row is replaced atomically with a complete payload and readers never observe partial data.
+
+## 11. Friends, Presence & Sharing (`SocialService`)
+
+### Privacy Defaults
+
+All three privacy booleans live in `social_privacy_settings` and default to `false` for every user: `discoverable`, `share_now_playing`, and `allow_friend_requests`. `GetPrivacySettings` returns the stored row or all-false defaults. `UpdatePrivacySettings` is a replace-all update: proto3 booleans that are not set become `false`, so clients send the complete desired state.
+
+### Profile Discovery & Friendships
+
+- `SearchProfiles` returns at most 20 users with `discoverable = true`, excluding the caller. It matches `display_name ILIKE %query%` (with LIKE metacharacters escaped) or an exact case-insensitive email match when the query looks like an email. Blank queries return an empty list. Results expose `user_id`, `display_name`, `avatar_url`, and `relationship` (`none`, `friend`, `incoming_request`, or `outgoing_request`); email addresses are never returned.
+- `friendships` stores one canonical ordered pair `(user_low, user_high)` with `requested_by` and status `pending` or `accepted`.
+- `SendFriendRequest` requires an existing target other than the caller, with `discoverable = true` and `allow_friend_requests = true`. Existing accepted friendships and pending requests (in either direction) return `ALREADY_EXISTS`; a reverse pending request tells the caller to respond instead.
+- `RespondFriendRequest` is accepted only from the addressee (the party that is not `requested_by`) of a pending request. Accepting sets `accepted` and `responded_at`; rejecting deletes the pending row and returns a `rejected` `Friendship` without persisting it. `RemoveFriend` deletes an accepted pair. `ListFriends` returns accepted friends; `ListFriendRequests` returns incoming and outgoing pending requests.
+- Privacy changes affect discovery and new requests immediately, while accepted friendships remain until removed. Now-playing visibility is checked at read time.
+
+### Now Playing
+
+- `UpdateNowPlaying` requires `share_now_playing = true` and returns `FAILED_PRECONDITION` when sharing is disabled, except `clear = true`, which always deletes the caller's row. Field lengths are bounded (`source` <= 64 bytes, `track_key` <= 512, `title`/`artist`/`album` <= 512) and `position_ms` must be non-negative.
+- `social_now_playing` stores one row per user with `updated_at = NOW()` and nothing in Redis. `GetNowPlaying` is allowed for the caller or an accepted friend, requires the target's `share_now_playing = true` at read time, and returns `found = false` when the target has disabled sharing or the row is older than `SOCIAL_NOW_PLAYING_TTL_SECS` (default `600` seconds). `updated_at_unix_ms` is included.
+
+### Encrypted Playlist Shares
+
+- The server treats `ciphertext` as an opaque encrypted payload and never decrypts it. `CreatePlaylistShare` validates `title` (1 to 200 characters), non-empty `ciphertext` (at most 2 MiB), `nonce` (at most 64 bytes), `key_version`, and `expires_in_secs` (0 uses `PLAYLIST_SHARE_TTL_SECS`, default 90 days; negative values and values over 365 days are rejected). A user may hold at most 100 unrevoked, unexpired shares; past that `CreatePlaylistShare` returns `RESOURCE_EXHAUSTED`.
+- Each share gets a 32-byte random URL-safe base64 token and returns `url_path = /s/playlists/{token}`. `GetPlaylistShare` is public by token and returns `NOT_FOUND` when missing, revoked, or expired. `RevokePlaylistShare` requires auth and the owner; revoking someone else's token returns `NOT_FOUND`.
+- `GET /s/playlists/{token}` serves a small HTML handoff page that displays the escaped share title and links to `kopuz://playlist/share?token=...`. Any URL fragment (for example a client-side decryption key) is preserved by a tiny inline script and passed to Kopuz locally; missing or expired tokens return 404.
+
+### Public Jam Rooms
+
+- `jam_rooms.is_public` defaults to `FALSE`; existing rooms remain private after migration. `ListPublicJamRooms` requires authentication, returns only `is_public = TRUE` rooms that currently have at least one connected member (Redis presence), newest first (default limit 50, max 100), joins the host display name, and includes `invite_code`, `policy`, and `member_count`. Rooms are never deleted, so idle public rooms are not advertised; the newest 500 public rooms are considered per call. Joining still requires the invite code.
+
+### Social Configuration
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `SOCIAL_NOW_PLAYING_TTL_SECS` | `600` | Maximum age of a now-playing row before `GetNowPlaying` reports `found = false` |
+| `PLAYLIST_SHARE_TTL_SECS` | `7776000` (90 days) | Default playlist share lifetime when `expires_in_secs = 0` |
+
+## 12. Self-Host Music Library (`LibraryService`)
+
+Self-host mode turns a Kopuzer instance into a small personal music server for people running it on a NAS or home server: point it at a folder, and every authenticated Kopuz device can browse and stream it from anywhere. Accounts, devices, tokens, remote control, and E2EE sync are shared with the rest of the instance.
+
+### Configuration
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `SELF_HOST_MUSIC_DIR` | unset | Folder to scan and serve. Empty or unset disables self-host mode; every `LibraryService` RPC then returns `FAILED_PRECONDITION`. The folder must exist and be a directory at startup. |
+| `SELF_HOST_SCAN_ON_STARTUP` | `true` | Spawn a background scan after migrations. The scan runs after the server is wired and never blocks startup. |
+| `SELF_HOST_RESCAN_INTERVAL_SECS` | `0` | `0` disables periodic rescans. Positive values below `60` are raised to `60` seconds; the periodic task runs after the initial delay. |
+
+### Scanning and Metadata
+
+- The folder is walked recursively, skipping entries whose names start with `.` and skipping symlinks entirely (files and directories) so links cannot create cycles or escape the root.
+- Indexed extensions: `flac`, `mp3`, `m4a`, `mp4`, `ogg`, `opus`, `wav`, `aac`, `aiff`, `wma`. Content types are inferred from the extension (`audio/flac`, `audio/mpeg`, `audio/mp4`, `audio/ogg`, `audio/opus`, `audio/wav`, `audio/aac`, `audio/aiff`, `audio/x-ms-wma`).
+- Tags and duration are read with `lofty` on a blocking worker. Missing tags fall back to the filename stem for title, parent directories (`Artist/Album/track.ext`) for artist and album, and explicit defaults to `false`. Unparseable/dummy files are still indexed with fallback metadata and duration `0`.
+- Scans are serialized by an in-process Tokio mutex. Each scan replaces the index in one PostgreSQL transaction: new rows are inserted, changed rows are updated in place, unchanged rows only refresh `scanned_at`/`available`, and rows whose files disappeared are marked `available = FALSE` (hidden from every RPC) rather than deleted. The track `id` is preserved across rescans as long as `relative_path` is unchanged, including when a file disappears and later returns. If the root itself cannot be resolved or listed (for example an unmounted share), the scan fails and the index is left untouched instead of being treated as an empty library.
+
+### API Behavior and Streams
+
+- `ListTracks` supports `query` (case-insensitive substring match on title, artist, album, and relative path with literal `%`/`_`/`\`), default `limit` 100 (max 500), and an opaque base64url `page_token`. Invalid tokens return `INVALID_ARGUMENT`.
+- `GetTrack` returns the stored metadata for a track id; unknown, unavailable, or malformed ids fail (`NOT_FOUND` / `INVALID_ARGUMENT`).
+- `StreamTrack` opens the canonicalized file under the root, verifies the canonical path is still inside the root, and streams 64 KiB `LibraryChunk` frames carrying `content_type`, chunk byte `offset`, and `total_size`. `length = 0` reads to end of file; `offset > total_size` returns `OUT_OF_RANGE`; `offset == total_size` returns an empty stream. Files removed after scanning return `NOT_FOUND`. Reads seek and run on Tokio's async file I/O so streaming does not block async workers.
+- `Rescan` returns `{ added, updated, removed, total }`, where `removed` counts tracks newly marked unavailable. A `Rescan` that arrives while another scan (manual, startup, or periodic) is running returns `ABORTED` instead of queueing a second full scan.
+- `GetStats` returns available track count, total bytes, canonical root path, and the last scan timestamp in Unix milliseconds (`0` if never scanned).
+
+### Storage
+
+`library_tracks` (migration `20261218000003_self_host_library.sql`) stores `id UUID PRIMARY KEY`, unique `relative_path`, metadata fields, `size_bytes`, `content_type`, `mtime_unix_ms`, `available`, `scanned_at`, and `updated_at`, with indexes on `(available, title)` and `(available, artist)` for listing.
+
+### Security Notes
+
+- Every `LibraryService` RPC requires a Bearer JWT verified with `AppState::authenticate`.
+- The library is instance-wide: all authenticated users share the same tracks. There is no admin role, so `Rescan` and `GetStats` are available to any authenticated user.
+- Stored relative paths are validated to contain only normal components; before streaming, the path is joined to the canonical root, canonicalized, and checked with `starts_with(canonical_root)`, which blocks `..` traversal and symlinks that point outside the root.
+- Mount the music folder read-only in containers (`:ro`); Kopuzer only reads it. Self-host mode is per replica or shared volume, unlike the database-backed sync state.
+
+## 13. Opt-in Listening Stats and Recaps (`StatsService`)
+
+Listening stats are strictly opt-in and off by default because sync is otherwise end-to-end encrypted. Only `RecordListens` carries plaintext listen metadata (`source`, `track_key`, `title`, `artist`, `album`, `duration_ms`, `played_at`, optional ids); all other sync namespaces remain opaque AEAD ciphertexts.
+
+- **Settings:** `GetSettings` returns `enabled` (`false` when no settings row exists). `UpdateSettings` with `enabled=true` records the opt-in. Setting `enabled=false` keeps retained history unless `purge_existing=true`, which deletes the user's `listen_events` and `recap_shares` in one transaction. While disabled, `RecordListens` fails with `FAILED_PRECONDITION("listening stats are disabled, enable opt-in first")`.
+- **Validation and deduplication:** `RecordListens` accepts at most 500 listens per batch. `source` (64 bytes), `track_key` (512), `title` (512), and `artist` (512) are required and non-empty after trimming. `album` (512), `recording_id` (128), `isrc` (64), and `client_id` (128) are optional. `duration_ms` must be 1 to 24 hours, and `played_at_unix_ms` must be positive and at most 5 minutes in the future. When `client_id` is non-empty, duplicates are deduplicated per `(user_id, client_id)` through a partial unique index with `ON CONFLICT DO NOTHING`; the response reports `accepted` and `deduplicated` counts. Empty `client_id` values are never deduplicated.
+- **Recap bounds:** `GetRecap` and `CreateRecapShare` take `period` (`"month"` or `"year"`, empty defaults to `"month"`), `anchor` (`YYYY-MM` or `YYYY`, empty defaults to the current period in the supplied offset), and `utc_offset_minutes` (clamped to `-840..=840`). Local midnight at the period start and end are converted from the fixed offset to UTC, yielding a half-open `[start, end)` range used for all queries. `Recap.period_start` and `Recap.period_end` are UTC RFC 3339 timestamps.
+- **Aggregations:** Totals are `COUNT(*)`, `SUM(duration_ms)`, `COUNT(DISTINCT LOWER(BTRIM(artist)))`, and `COUNT(DISTINCT (source, track_key))`. Top lists are computed in PostgreSQL with the `(user_id, played_at)` index and deterministic ordering (`plays DESC`, `total_ms DESC`, `key ASC`, with `source ASC` for tracks): top 5 artists (`key = LOWER(BTRIM(artist))`), top 10 tracks (grouped by `(source, track_key)`), and top 5 albums (`key = LOWER(BTRIM(album))`, skipping empty albums). When stats are disabled, `GetRecap` still validates the period and returns an empty recap with `enabled=false` and zero totals instead of exposing retained events.
+- **Shares:** `CreateRecapShare` freezes the computed recap as JSONB in `recap_shares` under a random 32-byte base64url token and returns `url_path = "/recap/{token}"` with `expires_at_unix_ms`. Links expire after `RECAP_SHARE_TTL_SECS` (default 30 days, minimum 60 seconds); later listens never mutate an existing snapshot. `DeleteRecapShare` removes only the caller's own share. A user may hold at most 50 unexpired recap shares (`RESOURCE_EXHAUSTED` past that); creating a share also deletes that user's expired ones.
+- **Public HTTP:** `GET /recap/{token}` returns an HTML page with a summary and an inline SVG card; `GET /recap/{token}.svg` returns the card as `image/svg+xml`. Both are unauthenticated, return 404 when a token is missing or expired, send `Cache-Control: no-store`, escape all untrusted text, use no external scripts, and never expose the user's email.
+
+## 14. Opt-in Scrobble Relay (`ScrobbleService`)
 
 Devices can submit listens to the hub once and let the server forward them to Last.fm and ListenBrainz with retries. This is opt-in per user and is the one place where listen metadata is stored in plaintext.
 
@@ -327,9 +487,9 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 - **Backoff:** exponential delay starting at `SCROBBLE_RETRY_BASE_SECS` (default 30) for attempt 1, doubling per attempt, capped at `SCROBBLE_RETRY_MAX_SECS` (default 6 hours). After `SCROBBLE_MAX_ATTEMPTS` (default 8) the row becomes `failed`. Delivery failures set `last_error` and keep status `pending` until the next attempt; disabled settings or disabled services fail the row immediately. Worker interval is `SCROBBLE_WORKER_INTERVAL_SECS` (default 15) and batch size is `SCROBBLE_BATCH_SIZE` (default 50).
 - **Configuration:** `LASTFM_API_KEY` and `LASTFM_API_SECRET` supply the hub's Last.fm application credentials. `LASTFM_BASE_URL` and `LISTENBRAINZ_BASE_URL` can point at test doubles.
 
-## 11. Data Model & Redis Keyspace
+## 15. Data Model & Redis Keyspace
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `20261218000002_music_locker.sql`, `20261218000006_scrobble_relay.sql`, `20261218000009_transcode_cache.sql`, and `20261218000010_family_accounts.sql`)
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000001_encrypted_backups.sql`, `migrations/20261218000002_music_locker.sql`, `migrations/20261218000003_self_host_library.sql`, `migrations/20261218000005_metadata_cache.sql`, `migrations/20261218000006_scrobble_relay.sql`, `migrations/20261218000007_listening_stats.sql`, `migrations/20261218000008_social.sql`, `migrations/20261218000009_transcode_cache.sql`, and `migrations/20261218000010_family_accounts.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -340,7 +500,7 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `refresh_tokens` | `id UUID` | Unique `token_hash`, index `user_id` | Rotating SHA-256 refresh tokens bound to device |
 | `sync_ops` | `server_seq BIGSERIAL` | Unique `(user_id, device_id, client_seq)`, index `(user_id, server_seq)` | Append-only E2EE op-log |
 | `sync_snapshots` | `(user_id, kind)` | Upsert per kind | Latest E2EE checkpoint / queue handoff blob |
-| `jam_rooms` | `id UUID` | Unique `invite_code` | Persistent Jam room metadata and JSONB playback/queue state |
+| `jam_rooms` | `id UUID` | Unique `invite_code`, partial public index on `is_public = TRUE` | Persistent Jam room metadata, `is_public` flag, and JSONB playback/queue state |
 | `locker_blobs` | `hash TEXT` | Unique object per hash, `ref_count` | Global content-addressed locker blob metadata |
 | `locker_tracks` | `id UUID` | Index `(user_id, created_at DESC, id DESC)`, index `blob_hash` | Per-user music locker tracks referencing `locker_blobs` |
 | `families` | `id UUID` | `owner_user_id` references `users` | Household metadata and current owner |
@@ -348,6 +508,16 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `family_invites` | `code TEXT` | Index `family_id` | Single-use invites with role, expiry, and `used_at` |
 | `family_parental_controls` | `(family_id, user_id)` | Composite FK to `family_members` with cascade | Per-child explicit and allowed-hours controls |
 | `transcode_cache` | `(blob_hash, quality)` | FK to `locker_blobs(hash)` with `ON DELETE CASCADE`, index `last_accessed_at` | Local transcoded output metadata keyed by source blob and stream quality |
+| `metadata_cache` | `cache_key TEXT` | Index `expires_at` | Shared lyrics, cover art, and MusicBrainz cache with positive/negative TTLs |
+| `encrypted_backups` | `id UUID` | Indexes `(user_id, device_id, created_at DESC)` and `(user_id, created_at DESC)` | Retention-capped E2EE full library/settings backups per device |
+| `library_tracks` | `id UUID` | Unique `relative_path`, indexes `(available, title)` and `(available, artist)` | Self-host music index (metadata, path, size, mtime, availability, scan timestamps) |
+| `listening_stats_settings` | `user_id UUID` | FK `users(id)` cascade | Opt-in flag and update timestamp for listening stats |
+| `listen_events` | `id BIGSERIAL` | Unique `(user_id, client_id) WHERE client_id <> ''`, index `(user_id, played_at)` | Plaintext listen metadata stored only after opt-in |
+| `recap_shares` | `token TEXT` | Index `(user_id, expires_at)` | Frozen recap snapshots for public share cards |
+| `social_privacy_settings` | `user_id UUID` | Partial index where `discoverable = TRUE` | Per-user privacy booleans, all default `FALSE` |
+| `friendships` | `(user_low, user_high)` | `CHECK (user_low < user_high)`, indexes on `user_high` and pending `requested_by` | Canonical friend requests and accepted friendships |
+| `social_now_playing` | `user_id UUID` | Index on `updated_at` | Latest track presence with read-time TTL |
+| `playlist_shares` | `token TEXT` | Indexes on `owner_user_id` and `expires_at` | Opaque encrypted playlist share payloads and expiry/revocation state |
 | `scrobble_settings` | `user_id UUID` | Defaults all off | Opt-in relay flags, usernames, and server-side Last.fm session key / ListenBrainz token |
 | `scrobble_queue` | `id UUID` | Partial unique `(user_id, service, client_id)` where `client_id <> ''`; indexes `(status, next_attempt_at)` and `(user_id, created_at DESC)` | Plaintext listen queue per service with attempts, `last_error`, and retry schedule |
 
@@ -361,11 +531,15 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `kopuzer:passkey:auth:{id}` | JSON String | `300s` | WebAuthn authentication ceremony state |
 | `kopuzer:online:{user_id}:{device_id}` | JSON String | `90s` | Online device presence + E2EE playback summary |
 | `kopuzer:online_set:{user_id}` | Set | `120s` | Active device ID index per user |
+| `kopuzer:pairing:session:{session_id}` | JSON String | `PAIRING_TTL_SECS` | Pairing session status, owner/device routing metadata, sealed key ciphertext |
+| `kopuzer:pairing:token:{token}` | String | `PAIRING_TTL_SECS` | Pairing bearer token to `session_id` lookup |
+| `kopuzer:pairing:code:{code}` | String | `PAIRING_TTL_SECS` | Short pairing code to `session_id` lookup |
+| `kopuzer:pairing:create:{user_id}` | Counter (Lua) | `60s` | Per-user pairing session creation rate limit |
 | `kopuzer:sync:{user_id}` | Pub/Sub | n/a | Live E2EE sync op notifications |
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
 
-## 12. Observability & Telemetry (Default OFF)
+## 16. Observability & Telemetry (Default OFF)
 
 Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METRICS_ENABLED` (default mirrors `OTEL_ENABLED`):
 
@@ -381,12 +555,17 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_transcode_cache_hits_total`
   - `kopuzer_transcode_cache_misses_total`
   - `kopuzer_transcode_errors_total`
+  - `kopuzer_pairing_sessions_created_total`
+  - `kopuzer_pairing_sessions_completed_total`
+  - `kopuzer_backups_uploaded_total`
+  - `kopuzer_backups_deleted_total`
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 
-## 13. Deployment & Operations
+## 17. Deployment & Operations
 
 - **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`. The runtime image installs `ffmpeg` so locker transcoding works out of the box.
-- **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources). The music locker uses a local volume by default; S3/MinIO is optional and enabled with `LOCKER_STORAGE_BACKEND=s3` plus the `LOCKER_S3_*` variables. The transcode cache shares the locker volume and is configured with the `TRANSCODE_*` variables.
-- **Kubernetes Helm Chart (`charts/kopuzer`):** Non-root `readOnlyRootFilesystem` pods, separate gRPC (`appProtocol: grpc`) and HTTP Ingress support, `existingSecret` support for Vault/ExternalSecrets, `/healthz` + `/readyz` probes, optional HPA, and optional Prometheus Operator `ServiceMonitor`.
+- **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources). The music locker uses a local volume by default; S3/MinIO is optional and enabled with `LOCKER_STORAGE_BACKEND=s3` plus the `LOCKER_S3_*` variables. The transcode cache shares the locker volume and is configured with the `TRANSCODE_*` variables. Self-host mode is documented with a commented read-only music volume example and `SELF_HOST_*` environment variables.
+- **Kubernetes Helm Chart (`charts/kopuzer`):** Non-root `readOnlyRootFilesystem` pods, separate gRPC (`appProtocol: grpc`) and HTTP Ingress support, `existingSecret` support for Vault/ExternalSecrets, `/healthz` + `/readyz` probes, optional HPA, optional Prometheus Operator `ServiceMonitor`, and `config.selfHost` values rendered into the ConfigMap.
 - **Graceful shutdown:** Handles `SIGINT` and `SIGTERM`, draining both Tonic gRPC and Axum HTTP servers and flushing any active OpenTelemetry span batch before process exit.
+- **Recap share TTL:** `RECAP_SHARE_TTL_SECS` controls public recap link lifetime (default `2592000` = 30 days, clamped to at least 60 seconds).
