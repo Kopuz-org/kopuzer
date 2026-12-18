@@ -974,6 +974,181 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn playlists_folders_and_queue_handoff_round_trip() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+
+        let (desktop, _, _) = db
+            .push_sync_ops(
+                user,
+                "desktop-1",
+                &[
+                    NewSyncOp {
+                        client_seq: 1,
+                        hlc_ms: 1_760_000_000_100,
+                        namespace: "playlists".into(),
+                        ciphertext: b"playlist-create".to_vec(),
+                        nonce: vec![1; 12],
+                        key_version: 1,
+                    },
+                    NewSyncOp {
+                        client_seq: 2,
+                        hlc_ms: 1_760_000_000_200,
+                        namespace: "playlists".into(),
+                        ciphertext: b"playlist-entry-put".to_vec(),
+                        nonce: vec![2; 12],
+                        key_version: 1,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(desktop.len(), 2);
+
+        let (phone, _, _) = db
+            .push_sync_ops(
+                user,
+                "phone-1",
+                &[
+                    NewSyncOp {
+                        client_seq: 1,
+                        hlc_ms: 1_760_000_000_300,
+                        namespace: "playlist_folders".into(),
+                        ciphertext: b"folder-create".to_vec(),
+                        nonce: vec![3; 12],
+                        key_version: 1,
+                    },
+                    NewSyncOp {
+                        client_seq: 2,
+                        hlc_ms: 1_760_000_000_400,
+                        namespace: "playlist_folders".into(),
+                        ciphertext: b"folder-playlist-set".to_vec(),
+                        nonce: vec![4; 12],
+                        key_version: 1,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(phone.len(), 2);
+
+        let (all, latest, has_more) = db.pull_sync_ops(user, 0, None, 100).await.unwrap();
+        assert!(!has_more);
+        assert_eq!(
+            all.iter()
+                .map(|row| (
+                    row.namespace.as_str(),
+                    row.device_id.as_str(),
+                    row.client_seq
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("playlists", "desktop-1", 1),
+                ("playlists", "desktop-1", 2),
+                ("playlist_folders", "phone-1", 1),
+                ("playlist_folders", "phone-1", 2),
+            ]
+        );
+        assert!(all.windows(2).all(|w| w[0].server_seq < w[1].server_seq));
+        assert_eq!(latest, all[3].server_seq);
+        assert_eq!(all[0].ciphertext, b"playlist-create");
+        assert_eq!(all[1].nonce, vec![2; 12]);
+        assert_eq!(all[2].hlc_ms, 1_760_000_000_300);
+        assert_eq!(all[3].key_version, 1);
+
+        let (playlists, _, _) = db
+            .pull_sync_ops(user, 0, Some("playlists"), 100)
+            .await
+            .unwrap();
+        assert_eq!(playlists.len(), 2);
+        assert_eq!(playlists[0].ciphertext, b"playlist-create");
+        assert_eq!(playlists[1].ciphertext, b"playlist-entry-put");
+
+        let (folders, _, _) = db
+            .pull_sync_ops(user, desktop[1].server_seq, Some("playlist_folders"), 100)
+            .await
+            .unwrap();
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].ciphertext, b"folder-create");
+        assert_eq!(folders[1].ciphertext, b"folder-playlist-set");
+
+        let kind = "queue-handoff-v1:desktop-1";
+        assert!(kind.len() <= 64);
+        let ciphertext = br#"{"v":1,"device_id":"desktop-1","playing":true,"position_ms":42000}"#;
+        let nonce = vec![9; 12];
+        let stored = db
+            .put_snapshot(&NewSyncSnapshot {
+                user_id: user,
+                device_id: "desktop-1",
+                kind,
+                through_server_seq: latest,
+                ciphertext,
+                nonce: &nonce,
+                key_version: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored.kind, kind);
+        assert_eq!(stored.device_id, "desktop-1");
+        assert_eq!(stored.through_server_seq, latest);
+        assert_eq!(stored.ciphertext, ciphertext);
+
+        let loaded = db.get_snapshot(user, kind).await.unwrap().unwrap();
+        assert_eq!(loaded.kind, kind);
+        assert_eq!(loaded.device_id, "desktop-1");
+        assert_eq!(loaded.through_server_seq, latest);
+        assert_eq!(loaded.ciphertext, ciphertext);
+        assert_eq!(loaded.nonce, nonce);
+        assert_eq!(loaded.key_version, 1);
+
+        let updated_ciphertext =
+            br#"{"v":1,"device_id":"desktop-1","playing":false,"position_ms":43000}"#;
+        let updated = db
+            .put_snapshot(&NewSyncSnapshot {
+                user_id: user,
+                device_id: "desktop-1",
+                kind,
+                through_server_seq: latest + 1,
+                ciphertext: updated_ciphertext,
+                nonce: &[8; 12],
+                key_version: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated.through_server_seq, latest + 1);
+        let reloaded = db.get_snapshot(user, kind).await.unwrap().unwrap();
+        assert_eq!(reloaded.ciphertext, updated_ciphertext);
+
+        let shared = db
+            .put_snapshot(&NewSyncSnapshot {
+                user_id: user,
+                device_id: "desktop-1",
+                kind: "queue-handoff-v1",
+                through_server_seq: latest,
+                ciphertext,
+                nonce: &nonce,
+                key_version: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(shared.kind, "queue-handoff-v1");
+        assert!(
+            db.get_snapshot(user, "queue-handoff-v1:phone-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let loaded_shared = db
+            .get_snapshot(user, "queue-handoff-v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_shared.ciphertext, ciphertext);
+        let loaded_device = db.get_snapshot(user, kind).await.unwrap().unwrap();
+        assert_eq!(loaded_device.ciphertext, updated_ciphertext);
+    }
+
+    #[tokio::test]
     async fn a_reader_following_the_cursor_sees_every_concurrent_push() {
         let Some(db) = test_db().await else { return };
         let user = test_user(&db).await;
