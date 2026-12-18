@@ -1,6 +1,7 @@
 //! Lightweight Axum HTTP server for Kubernetes liveness/readiness probes
-//! (`/healthz`, `/readyz`), optional Prometheus metrics (`/metrics`), and
-//! OAuth browser callback handoff pages (`/oauth/{provider}/callback`).
+//! (`/healthz`, `/readyz`), optional Prometheus metrics (`/metrics`),
+//! OAuth browser callback handoff pages (`/oauth/{provider}/callback`), and
+//! the versioned hosted music API (`/api/v1/hosted/...`).
 
 use std::collections::HashMap;
 
@@ -19,6 +20,7 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/oauth/{provider}/callback", get(oauth_callback_get))
         .route("/oauth/{provider}/callback", post(oauth_callback_post))
+        .merge(crate::hosted::router())
         .with_state(state)
 }
 
