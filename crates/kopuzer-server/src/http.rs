@@ -4,7 +4,7 @@
 //! public playlist share handoff pages (`/s/playlists/{token}`), public
 //! listening stats recap share pages (`/recap/{token}`), the versioned hosted
 //! music API (`/api/v1/hosted/...`), and the static web player (`/`, `/app.js`,
-//! `/styles.css`).
+//! `/styles.css`) and management console (`/admin`, `/admin.js`, `/admin.css`).
 
 use std::collections::HashMap;
 
@@ -20,6 +20,9 @@ use crate::stats::{RecapSnapshot, render_recap_html, render_recap_svg};
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
+const ADMIN_HTML: &str = include_str!("../web/admin.html");
+const ADMIN_JS: &str = include_str!("../web/admin.js");
+const ADMIN_CSS: &str = include_str!("../web/admin.css");
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' http: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 pub fn router(state: AppState) -> Router {
@@ -44,12 +47,20 @@ fn web_assets_router(enabled: bool) -> Router {
             .route("/app.js", get(serve_app_js))
             .route("/styles.css", get(serve_styles_css))
             .route("/favicon.ico", get(favicon))
+            .route("/admin", get(serve_admin))
+            .route("/admin/", get(serve_admin))
+            .route("/admin.js", get(serve_admin_js))
+            .route("/admin.css", get(serve_admin_css))
     } else {
         Router::new()
             .route("/", get(web_not_found))
             .route("/app.js", get(web_not_found))
             .route("/styles.css", get(web_not_found))
             .route("/favicon.ico", get(web_not_found))
+            .route("/admin", get(web_not_found))
+            .route("/admin/", get(web_not_found))
+            .route("/admin.js", get(web_not_found))
+            .route("/admin.css", get(web_not_found))
     }
 }
 
@@ -78,6 +89,18 @@ async fn serve_app_js() -> Response {
 
 async fn serve_styles_css() -> Response {
     static_asset(STYLES_CSS, "text/css; charset=utf-8")
+}
+
+async fn serve_admin() -> Response {
+    static_asset(ADMIN_HTML, "text/html; charset=utf-8")
+}
+
+async fn serve_admin_js() -> Response {
+    static_asset(ADMIN_JS, "text/javascript; charset=utf-8")
+}
+
+async fn serve_admin_css() -> Response {
+    static_asset(ADMIN_CSS, "text/css; charset=utf-8")
 }
 
 async fn favicon() -> Response {
@@ -646,12 +669,57 @@ mod tests {
 
     #[tokio::test]
     async fn web_routes_are_404_when_disabled() {
-        for uri in ["/", "/app.js", "/styles.css", "/favicon.ico"] {
+        for uri in [
+            "/",
+            "/app.js",
+            "/styles.css",
+            "/favicon.ico",
+            "/admin",
+            "/admin.js",
+            "/admin.css",
+        ] {
             let response = web_assets_router(false)
                 .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn serves_management_console_with_csp() {
+        for (uri, content_type) in [
+            ("/admin", "text/html"),
+            ("/admin/", "text/html"),
+            ("/admin.js", "text/javascript"),
+            ("/admin.css", "text/css"),
+        ] {
+            let response = get(uri).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let headers = response.headers();
+            assert!(
+                headers
+                    .get(header::CONTENT_TYPE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(content_type),
+                "{uri}"
+            );
+            assert!(
+                headers
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .contains("script-src 'self'"),
+                "{uri}"
+            );
+        }
+        // The console must load its own assets so the CSP allows them.
+        assert!(ADMIN_HTML.contains(r#"src="/admin.js""#));
+        assert!(ADMIN_HTML.contains(r#"href="/admin.css""#));
+        assert!(!ADMIN_HTML.contains("<script>"));
+        assert!(!ADMIN_HTML.contains("style="));
     }
 }

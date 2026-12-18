@@ -94,6 +94,22 @@ The server hosts a dependency-free browser client from the HTTP listener (`/`, `
 - The browser uses the unary/server-streaming Jam RPCs `SendJamFrame` and `WatchJamRoom` because gRPC-web does not support bidirectional streams. Playback controls, queue mutations, presence, policy enforcement, and clock synchronization match `JamStream`. Locker (`LockerService`), self-hosted library (`LibraryService`), and public room discovery (`SocialService`) calls are made by method path and show an unavailable notice when those optional services are not registered.
 - The web player UI supports login/register, Locker and self-host library playback through streamed `StreamTrack` chunks, online device listing with pre-encrypted remote command relay, and Jam room creation, joining, queue/playback control, and clock ping display.
 
+### Management Console
+
+`/admin` (with `/admin.js` and `/admin.css`) serves a management console from the same static bundle, under the same CSP and `WEB_PLAYER_ENABLED` switch. It shares the web player's `sessionStorage` session and gRPC-web endpoint resolution (including `?grpc=`), so signing in once covers both pages in a tab. The console is per-account: Kopuzer has no admin role, so it manages what the signed-in user owns.
+
+- **Overview:** `/healthz`, `/readyz` and `/metrics` reachability, the signed-in user and device, and a feature grid. Each optional service is probed with a cheap call; `UNIMPLEMENTED` means the build lacks the service, and `FAILED_PRECONDITION` from `LibraryService`/`MetadataService` means it is switched off (`SELF_HOST_MUSIC_DIR`, `METADATA_CACHE_ENABLED`). Any other answer, such as `NOT_FOUND` from `GetFamily`, counts as enabled.
+- **Account & devices:** profile, `ListDevices` merged with `ListOnlineDevices`, `RevokeDevice`, `ListPasskeys`/`DeletePasskey`, and pairing availability. Pairing itself stays in the apps because it hands over the E2EE key, which the console never holds.
+- **Sync:** `GetSyncStats` totals and per-namespace sizes, and a guarded `PruneOps` form.
+- **Backups:** `ListBackups`, `GetBackup` downloads (still encrypted, as JSON with base64 `nonce` and `ciphertext`) and `DeleteBackup`.
+- **Self-host library:** `GetStats`, `Rescan` (reports `ABORTED` as a scan already running) and `ListTracks` search with paging.
+- **Music locker:** `GetUsage` against the quota, `ListTracks`, `DeleteTrack`, uploads through `POST /api/v1/hosted/tracks` (gRPC-web cannot client-stream `UploadTrack`), and signed stream links from `POST /api/v1/hosted/tracks/{id}/stream-url`.
+- **Family:** create or join; rename, leave and delete; members with role changes, ownership transfer, locker sharing and removal; invites; a parental controls editor that shows UTC windows in local time; and the shared family library.
+- **Social:** privacy settings, friends and requests, profile search, playlist share revocation and live public Jam rooms.
+- **Scrobbling:** Last.fm and ListenBrainz settings (credentials are write-only) and the delivery queue with retry for failed rows.
+- **Listening stats:** recording on/off (optionally purging history), month/year recaps in the browser's UTC offset, and recap share cards.
+- **Metadata cache:** a lookup tool for `GetTrackMetadata`, `GetLyrics` and `GetCoverArt` that shows whether each answer came from the shared cache.
+
 ## 4. Authentication & Security Architecture
 
 ### 4.1 Password Hashing (Argon2id)
