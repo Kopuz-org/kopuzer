@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -21,6 +21,8 @@ pub enum DbError {
     UnverifiedEmailConflict,
     #[error("not found")]
     NotFound,
+    #[error("snapshot was modified since the expected version")]
+    SnapshotConflict,
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 }
@@ -157,6 +159,17 @@ pub struct NewLockerTrack<'a> {
     pub explicit: bool,
 }
 
+#[derive(Debug, Clone, FromRow)]
+pub struct TranscodeCacheRow {
+    pub blob_hash: String,
+    pub quality: i16,
+    pub object_key: String,
+    pub size_bytes: i64,
+    pub content_type: String,
+    pub created_at: DateTime<Utc>,
+    pub last_accessed_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Error)]
 pub enum LockerCommitError {
     #[error("quota exceeded")]
@@ -210,6 +223,66 @@ pub struct OAuthUserInfo {
     pub email_verified: bool,
     pub display_name: Option<String>,
     pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ScrobbleSettingsRow {
+    pub user_id: Uuid,
+    pub enabled: bool,
+    pub lastfm_enabled: bool,
+    pub listenbrainz_enabled: bool,
+    pub lastfm_username: String,
+    pub lastfm_session_key: String,
+    pub listenbrainz_username: String,
+    pub listenbrainz_token: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewScrobbleSettings {
+    pub user_id: Uuid,
+    pub enabled: bool,
+    pub lastfm_enabled: bool,
+    pub listenbrainz_enabled: bool,
+    pub lastfm_username: String,
+    pub lastfm_session_key: String,
+    pub listenbrainz_username: String,
+    pub listenbrainz_token: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewScrobbleRecord {
+    pub artist: String,
+    pub track: String,
+    pub album: String,
+    pub album_artist: String,
+    pub played_at_unix_ms: i64,
+    pub duration_ms: i64,
+    pub musicbrainz_recording_id: String,
+    pub isrc: String,
+    pub client_id: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ScrobbleQueueRow {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub service: String,
+    pub client_id: String,
+    pub artist: String,
+    pub track: String,
+    pub album: String,
+    pub album_artist: String,
+    pub played_at_unix_ms: i64,
+    pub duration_ms: i64,
+    pub musicbrainz_recording_id: String,
+    pub isrc: String,
+    pub status: String,
+    pub attempts: i32,
+    pub last_error: String,
+    pub next_attempt_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub sent_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone)]
@@ -790,17 +863,81 @@ impl Database {
         &self,
         snap: &NewSyncSnapshot<'_>,
     ) -> Result<SyncSnapshotRow, DbError> {
+        self.put_snapshot_conditional(snap, None).await
+    }
+
+    /// Store a snapshot. When `expected_updated_at_unix_ms` is `Some`, the
+    /// write only applies if the existing snapshot's `updated_at`, truncated
+    /// to milliseconds, matches it; a missing snapshot or a mismatch returns
+    /// `DbError::SnapshotConflict`. The check and write share a transaction
+    /// and lock the existing row so concurrent conditional writers serialize.
+    pub async fn put_snapshot_conditional(
+        &self,
+        snap: &NewSyncSnapshot<'_>,
+        expected_updated_at_unix_ms: Option<u64>,
+    ) -> Result<SyncSnapshotRow, DbError> {
+        let Some(expected_updated_at_unix_ms) = expected_updated_at_unix_ms else {
+            let row = sqlx::query_as::<_, SyncSnapshotRow>(
+                r#"
+                INSERT INTO sync_snapshots (user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+                ON CONFLICT (user_id, kind) DO UPDATE
+                SET device_id = EXCLUDED.device_id,
+                    through_server_seq = EXCLUDED.through_server_seq,
+                    ciphertext = EXCLUDED.ciphertext,
+                    nonce = EXCLUDED.nonce,
+                    key_version = EXCLUDED.key_version,
+                    updated_at = GREATEST(NOW(), sync_snapshots.updated_at + INTERVAL '1 millisecond')
+                RETURNING user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at
+                "#,
+            )
+            .bind(snap.user_id)
+            .bind(snap.kind)
+            .bind(snap.device_id)
+            .bind(snap.through_server_seq)
+            .bind(snap.ciphertext)
+            .bind(snap.nonce)
+            .bind(snap.key_version)
+            .fetch_one(&self.pool)
+            .await?;
+            return Ok(row);
+        };
+
+        let mut tx = self.pool.begin().await?;
+        let current: Option<DateTime<Utc>> = sqlx::query_scalar(
+            r#"
+            SELECT updated_at
+            FROM sync_snapshots
+            WHERE user_id = $1 AND kind = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(snap.user_id)
+        .bind(snap.kind)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(current) = current else {
+            tx.rollback().await?;
+            return Err(DbError::SnapshotConflict);
+        };
+        if current.timestamp_millis().max(0) as u64 != expected_updated_at_unix_ms {
+            tx.rollback().await?;
+            return Err(DbError::SnapshotConflict);
+        }
+
+        // Advance by at least one millisecond so the value returned to the
+        // client always differs from the expected timestamp, even if both
+        // writes land in the same millisecond.
         let row = sqlx::query_as::<_, SyncSnapshotRow>(
             r#"
-            INSERT INTO sync_snapshots (user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-            ON CONFLICT (user_id, kind) DO UPDATE
-            SET device_id = EXCLUDED.device_id,
-                through_server_seq = EXCLUDED.through_server_seq,
-                ciphertext = EXCLUDED.ciphertext,
-                nonce = EXCLUDED.nonce,
-                key_version = EXCLUDED.key_version,
-                updated_at = NOW()
+            UPDATE sync_snapshots
+            SET device_id = $3,
+                through_server_seq = $4,
+                ciphertext = $5,
+                nonce = $6,
+                key_version = $7,
+                updated_at = GREATEST(NOW(), updated_at + INTERVAL '1 millisecond')
+            WHERE user_id = $1 AND kind = $2
             RETURNING user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at
             "#,
         )
@@ -811,8 +948,9 @@ impl Database {
         .bind(snap.ciphertext)
         .bind(snap.nonce)
         .bind(snap.key_version)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(row)
     }
 
@@ -1098,14 +1236,16 @@ impl Database {
     /// same content blocks on that row and, once it sees the row gone, writes
     /// the object again. Deleting after commit could remove that fresh object
     /// and leave the new track pointing at nothing. A failed object delete is
-    /// logged and only leaks storage. Returns whether a track was deleted and
-    /// the object key that was removed, if any.
+    /// logged and only leaks storage. Returns whether a track was deleted, the
+    /// object key that was removed, if any, and the keys of the blob's transcode
+    /// cache entries, which the caller removes after commit (a missing cache
+    /// file is regenerated on the next request).
     pub async fn delete_locker_track(
         &self,
         user_id: Uuid,
         track_id: Uuid,
         delete_blob: impl FnOnce(String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
-    ) -> Result<(bool, Option<String>), DbError> {
+    ) -> Result<(bool, Option<String>, Vec<String>), DbError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
             .bind(format!("locker:{user_id}"))
@@ -1121,7 +1261,7 @@ impl Database {
         .await?;
         let Some(blob_hash) = blob_hash else {
             tx.rollback().await?;
-            return Ok((false, None));
+            return Ok((false, None, Vec::new()));
         };
 
         let blob: Option<(String, i64)> = sqlx::query_as(
@@ -1132,9 +1272,16 @@ impl Database {
         .await?;
 
         let mut orphan_key = None;
+        let mut orphan_transcodes = Vec::new();
         if let Some((object_key, ref_count)) = blob
             && ref_count <= 0
         {
+            orphan_transcodes = sqlx::query_scalar(
+                "DELETE FROM transcode_cache WHERE blob_hash = $1 RETURNING object_key",
+            )
+            .bind(&blob_hash)
+            .fetch_all(&mut *tx)
+            .await?;
             sqlx::query("DELETE FROM locker_blobs WHERE hash = $1")
                 .bind(&blob_hash)
                 .execute(&mut *tx)
@@ -1146,7 +1293,384 @@ impl Database {
         }
 
         tx.commit().await?;
-        Ok((true, orphan_key))
+        Ok((true, orphan_key, orphan_transcodes))
+    }
+
+    /// Begins a transaction holding a transaction scoped advisory lock
+    /// identified by `lock_key`. The lock is released on commit or rollback,
+    /// which serializes work that shares the same key.
+    pub async fn begin_advisory_xact_lock(
+        &self,
+        lock_key: &str,
+    ) -> Result<Transaction<'static, Postgres>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+
+    pub async fn transcode_cache_get_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        blob_hash: &str,
+        quality: i16,
+    ) -> Result<Option<TranscodeCacheRow>, sqlx::Error> {
+        sqlx::query_as::<_, TranscodeCacheRow>(
+            r#"
+            SELECT blob_hash, quality, object_key, size_bytes, content_type,
+                   created_at, last_accessed_at
+            FROM transcode_cache
+            WHERE blob_hash = $1 AND quality = $2
+            "#,
+        )
+        .bind(blob_hash)
+        .bind(quality)
+        .fetch_optional(&mut **tx)
+        .await
+    }
+
+    pub async fn transcode_cache_get(
+        &self,
+        blob_hash: &str,
+        quality: i16,
+    ) -> Result<Option<TranscodeCacheRow>, DbError> {
+        let row = sqlx::query_as::<_, TranscodeCacheRow>(
+            r#"
+            SELECT blob_hash, quality, object_key, size_bytes, content_type,
+                   created_at, last_accessed_at
+            FROM transcode_cache
+            WHERE blob_hash = $1 AND quality = $2
+            "#,
+        )
+        .bind(blob_hash)
+        .bind(quality)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn transcode_cache_touch(
+        &self,
+        blob_hash: &str,
+        quality: i16,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE transcode_cache SET last_accessed_at = clock_timestamp() WHERE blob_hash = $1 AND quality = $2",
+        )
+        .bind(blob_hash)
+        .bind(quality)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_scrobble_settings(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Option<ScrobbleSettingsRow>, DbError> {
+        let row = sqlx::query_as::<_, ScrobbleSettingsRow>(
+            r#"
+            SELECT user_id, enabled, lastfm_enabled, listenbrainz_enabled,
+                   lastfm_username, lastfm_session_key, listenbrainz_username,
+                   listenbrainz_token, updated_at
+            FROM scrobble_settings
+            WHERE user_id = $1
+            "#,
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn upsert_scrobble_settings(
+        &self,
+        settings: &NewScrobbleSettings,
+    ) -> Result<ScrobbleSettingsRow, DbError> {
+        let row = sqlx::query_as::<_, ScrobbleSettingsRow>(
+            r#"
+            INSERT INTO scrobble_settings (
+                user_id, enabled, lastfm_enabled, listenbrainz_enabled,
+                lastfm_username, lastfm_session_key, listenbrainz_username,
+                listenbrainz_token, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+            ON CONFLICT (user_id) DO UPDATE
+            SET enabled = EXCLUDED.enabled,
+                lastfm_enabled = EXCLUDED.lastfm_enabled,
+                listenbrainz_enabled = EXCLUDED.listenbrainz_enabled,
+                lastfm_username = EXCLUDED.lastfm_username,
+                lastfm_session_key = EXCLUDED.lastfm_session_key,
+                listenbrainz_username = EXCLUDED.listenbrainz_username,
+                listenbrainz_token = EXCLUDED.listenbrainz_token,
+                updated_at = NOW()
+            RETURNING user_id, enabled, lastfm_enabled, listenbrainz_enabled,
+                      lastfm_username, lastfm_session_key, listenbrainz_username,
+                      listenbrainz_token, updated_at
+            "#,
+        )
+        .bind(settings.user_id)
+        .bind(settings.enabled)
+        .bind(settings.lastfm_enabled)
+        .bind(settings.listenbrainz_enabled)
+        .bind(&settings.lastfm_username)
+        .bind(&settings.lastfm_session_key)
+        .bind(&settings.listenbrainz_username)
+        .bind(&settings.listenbrainz_token)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Queue each record for each enabled service in one transaction. Rows
+    /// with a non-empty `client_id` deduplicate per `(user_id, service,
+    /// client_id)`; rows without one are always inserted.
+    pub async fn enqueue_scrobbles(
+        &self,
+        user_id: Uuid,
+        services: &[&str],
+        records: &[NewScrobbleRecord],
+    ) -> Result<(u32, u32), DbError> {
+        let mut tx = self.pool.begin().await?;
+        let mut queued = 0u32;
+        let mut deduplicated = 0u32;
+
+        for service in services {
+            for record in records {
+                let inserted = sqlx::query_scalar::<_, Uuid>(
+                    r#"
+                    INSERT INTO scrobble_queue (
+                        id, user_id, service, client_id, artist, track, album,
+                        album_artist, played_at_unix_ms, duration_ms,
+                        musicbrainz_recording_id, isrc, status, attempts,
+                        last_error, next_attempt_at, created_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                            'pending', 0, '', NOW(), NOW())
+                    ON CONFLICT (user_id, service, client_id) WHERE client_id <> ''
+                    DO NOTHING
+                    RETURNING id
+                    "#,
+                )
+                .bind(Uuid::new_v4())
+                .bind(user_id)
+                .bind(*service)
+                .bind(&record.client_id)
+                .bind(&record.artist)
+                .bind(&record.track)
+                .bind(&record.album)
+                .bind(&record.album_artist)
+                .bind(record.played_at_unix_ms)
+                .bind(record.duration_ms)
+                .bind(&record.musicbrainz_recording_id)
+                .bind(&record.isrc)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                match inserted {
+                    Some(_) => queued += 1,
+                    None => deduplicated += 1,
+                }
+            }
+        }
+
+        tx.commit().await?;
+        Ok((queued, deduplicated))
+    }
+
+    pub async fn list_scrobble_queue(
+        &self,
+        user_id: Uuid,
+        status: &str,
+        limit: i64,
+    ) -> Result<Vec<ScrobbleQueueRow>, DbError> {
+        let rows = sqlx::query_as::<_, ScrobbleQueueRow>(
+            r#"
+            SELECT id, user_id, service, client_id, artist, track, album,
+                   album_artist, played_at_unix_ms, duration_ms,
+                   musicbrainz_recording_id, isrc, status, attempts, last_error,
+                   next_attempt_at, created_at, sent_at
+            FROM scrobble_queue
+            WHERE user_id = $1 AND ($2 = '' OR status = $2)
+            ORDER BY created_at DESC, id DESC
+            LIMIT $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(status)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Atomically claim due pending rows and increment their attempt counter.
+    /// Claim up to `limit` due rows. Claiming pushes `next_attempt_at` out by a
+    /// lease so the rows stop being due while they are delivered: otherwise
+    /// another replica, or the next worker tick, could claim and send the same
+    /// scrobble again. `mark_scrobble_*` settles each row; if the worker dies
+    /// first, the row becomes due again when the lease ends.
+    pub async fn claim_due_scrobbles(&self, limit: i64) -> Result<Vec<ScrobbleQueueRow>, DbError> {
+        let rows = sqlx::query_as::<_, ScrobbleQueueRow>(
+            r#"
+            WITH due AS (
+                SELECT id
+                FROM scrobble_queue
+                WHERE status = 'pending' AND next_attempt_at <= NOW()
+                ORDER BY next_attempt_at ASC, created_at ASC
+                LIMIT $1
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE scrobble_queue AS queue
+            SET attempts = queue.attempts + 1,
+                next_attempt_at = NOW() + INTERVAL '15 minutes'
+            FROM due
+            WHERE queue.id = due.id
+            RETURNING queue.id, queue.user_id, queue.service, queue.client_id,
+                      queue.artist, queue.track, queue.album, queue.album_artist,
+                      queue.played_at_unix_ms, queue.duration_ms,
+                      queue.musicbrainz_recording_id, queue.isrc, queue.status,
+                      queue.attempts, queue.last_error, queue.next_attempt_at,
+                      queue.created_at, queue.sent_at
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn mark_scrobble_sent(&self, id: Uuid) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE scrobble_queue
+            SET status = 'sent', sent_at = NOW(), last_error = ''
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn transcode_cache_touch_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        blob_hash: &str,
+        quality: i16,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE transcode_cache SET last_accessed_at = clock_timestamp() WHERE blob_hash = $1 AND quality = $2",
+        )
+        .bind(blob_hash)
+        .bind(quality)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_scrobble_retry(
+        &self,
+        id: Uuid,
+        next_attempt_at: DateTime<Utc>,
+        last_error: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE scrobble_queue
+            SET status = 'pending', next_attempt_at = $2, last_error = $3
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(next_attempt_at)
+        .bind(last_error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn transcode_cache_upsert_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        blob_hash: &str,
+        quality: i16,
+        object_key: &str,
+        size_bytes: i64,
+        content_type: &str,
+    ) -> Result<TranscodeCacheRow, sqlx::Error> {
+        let row = sqlx::query_as::<_, TranscodeCacheRow>(
+            r#"
+            INSERT INTO transcode_cache (
+                blob_hash, quality, object_key, size_bytes, content_type,
+                created_at, last_accessed_at
+            )
+            VALUES ($1, $2, $3, $4, $5, NOW(), clock_timestamp())
+            ON CONFLICT (blob_hash, quality) DO UPDATE
+            SET object_key = EXCLUDED.object_key,
+                size_bytes = EXCLUDED.size_bytes,
+                content_type = EXCLUDED.content_type,
+                last_accessed_at = clock_timestamp()
+            RETURNING blob_hash, quality, object_key, size_bytes, content_type,
+                      created_at, last_accessed_at
+            "#,
+        )
+        .bind(blob_hash)
+        .bind(quality)
+        .bind(object_key)
+        .bind(size_bytes)
+        .bind(content_type)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(row)
+    }
+
+    /// Evicts least recently accessed transcode cache rows until the total
+    /// cached size no longer exceeds `max_bytes`. The row identified by
+    /// `keep_hash` and `keep_quality` is never evicted, so a single result
+    /// larger than the cap is still servable. Returns the deleted object keys
+    /// so the caller can remove their files after commit.
+    pub async fn transcode_cache_evict_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        max_bytes: u64,
+        keep_hash: &str,
+        keep_quality: i16,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        let total: i64 =
+            sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM transcode_cache")
+                .fetch_one(&mut **tx)
+                .await?;
+        let mut remaining = total.max(0) as u64;
+        if remaining <= max_bytes {
+            return Ok(Vec::new());
+        }
+        let candidates: Vec<(String, i16, String, i64)> = sqlx::query_as(
+            r#"
+            SELECT blob_hash, quality, object_key, size_bytes
+            FROM transcode_cache
+            WHERE NOT (blob_hash = $1 AND quality = $2)
+            ORDER BY last_accessed_at ASC, blob_hash ASC, quality ASC
+            "#,
+        )
+        .bind(keep_hash)
+        .bind(keep_quality)
+        .fetch_all(&mut **tx)
+        .await?;
+        let mut evicted = Vec::new();
+        for (blob_hash, quality, object_key, size_bytes) in candidates {
+            if remaining <= max_bytes {
+                break;
+            }
+            sqlx::query("DELETE FROM transcode_cache WHERE blob_hash = $1 AND quality = $2")
+                .bind(&blob_hash)
+                .bind(quality)
+                .execute(&mut **tx)
+                .await?;
+            remaining = remaining.saturating_sub(size_bytes.max(0) as u64);
+            evicted.push(object_key);
+        }
+        Ok(evicted)
     }
 
     pub async fn locker_usage(&self, user_id: Uuid) -> Result<(u64, u64), DbError> {
@@ -1166,6 +1690,55 @@ impl Database {
                 .fetch_one(&self.pool)
                 .await?;
         Ok((used_bytes.max(0) as u64, track_count.max(0) as u64))
+    }
+
+    pub async fn mark_scrobble_failed(&self, id: Uuid, last_error: &str) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE scrobble_queue
+            SET status = 'failed', last_error = $2
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(last_error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Requeue failed rows owned by `user_id`. An empty `ids` slice requeues
+    /// every failed row for that user.
+    pub async fn retry_failed_scrobbles(
+        &self,
+        user_id: Uuid,
+        ids: &[Uuid],
+    ) -> Result<u64, DbError> {
+        let result = if ids.is_empty() {
+            sqlx::query(
+                r#"
+                UPDATE scrobble_queue
+                SET status = 'pending', attempts = 0, next_attempt_at = NOW(), last_error = ''
+                WHERE user_id = $1 AND status = 'failed'
+                "#,
+            )
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE scrobble_queue
+                SET status = 'pending', attempts = 0, next_attempt_at = NOW(), last_error = ''
+                WHERE user_id = $1 AND status = 'failed' AND id = ANY($2)
+                "#,
+            )
+            .bind(user_id)
+            .bind(ids.to_vec())
+            .execute(&self.pool)
+            .await?
+        };
+        Ok(result.rows_affected())
     }
 }
 
@@ -1212,6 +1785,181 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn playlists_folders_and_queue_handoff_round_trip() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+
+        let (desktop, _, _) = db
+            .push_sync_ops(
+                user,
+                "desktop-1",
+                &[
+                    NewSyncOp {
+                        client_seq: 1,
+                        hlc_ms: 1_760_000_000_100,
+                        namespace: "playlists".into(),
+                        ciphertext: b"playlist-create".to_vec(),
+                        nonce: vec![1; 12],
+                        key_version: 1,
+                    },
+                    NewSyncOp {
+                        client_seq: 2,
+                        hlc_ms: 1_760_000_000_200,
+                        namespace: "playlists".into(),
+                        ciphertext: b"playlist-entry-put".to_vec(),
+                        nonce: vec![2; 12],
+                        key_version: 1,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(desktop.len(), 2);
+
+        let (phone, _, _) = db
+            .push_sync_ops(
+                user,
+                "phone-1",
+                &[
+                    NewSyncOp {
+                        client_seq: 1,
+                        hlc_ms: 1_760_000_000_300,
+                        namespace: "playlist_folders".into(),
+                        ciphertext: b"folder-create".to_vec(),
+                        nonce: vec![3; 12],
+                        key_version: 1,
+                    },
+                    NewSyncOp {
+                        client_seq: 2,
+                        hlc_ms: 1_760_000_000_400,
+                        namespace: "playlist_folders".into(),
+                        ciphertext: b"folder-playlist-set".to_vec(),
+                        nonce: vec![4; 12],
+                        key_version: 1,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(phone.len(), 2);
+
+        let (all, latest, has_more) = db.pull_sync_ops(user, 0, None, 100).await.unwrap();
+        assert!(!has_more);
+        assert_eq!(
+            all.iter()
+                .map(|row| (
+                    row.namespace.as_str(),
+                    row.device_id.as_str(),
+                    row.client_seq
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("playlists", "desktop-1", 1),
+                ("playlists", "desktop-1", 2),
+                ("playlist_folders", "phone-1", 1),
+                ("playlist_folders", "phone-1", 2),
+            ]
+        );
+        assert!(all.windows(2).all(|w| w[0].server_seq < w[1].server_seq));
+        assert_eq!(latest, all[3].server_seq);
+        assert_eq!(all[0].ciphertext, b"playlist-create");
+        assert_eq!(all[1].nonce, vec![2; 12]);
+        assert_eq!(all[2].hlc_ms, 1_760_000_000_300);
+        assert_eq!(all[3].key_version, 1);
+
+        let (playlists, _, _) = db
+            .pull_sync_ops(user, 0, Some("playlists"), 100)
+            .await
+            .unwrap();
+        assert_eq!(playlists.len(), 2);
+        assert_eq!(playlists[0].ciphertext, b"playlist-create");
+        assert_eq!(playlists[1].ciphertext, b"playlist-entry-put");
+
+        let (folders, _, _) = db
+            .pull_sync_ops(user, desktop[1].server_seq, Some("playlist_folders"), 100)
+            .await
+            .unwrap();
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].ciphertext, b"folder-create");
+        assert_eq!(folders[1].ciphertext, b"folder-playlist-set");
+
+        let kind = "queue-handoff-v1:desktop-1";
+        assert!(kind.len() <= 64);
+        let ciphertext = br#"{"v":1,"device_id":"desktop-1","playing":true,"position_ms":42000}"#;
+        let nonce = vec![9; 12];
+        let stored = db
+            .put_snapshot(&NewSyncSnapshot {
+                user_id: user,
+                device_id: "desktop-1",
+                kind,
+                through_server_seq: latest,
+                ciphertext,
+                nonce: &nonce,
+                key_version: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored.kind, kind);
+        assert_eq!(stored.device_id, "desktop-1");
+        assert_eq!(stored.through_server_seq, latest);
+        assert_eq!(stored.ciphertext, ciphertext);
+
+        let loaded = db.get_snapshot(user, kind).await.unwrap().unwrap();
+        assert_eq!(loaded.kind, kind);
+        assert_eq!(loaded.device_id, "desktop-1");
+        assert_eq!(loaded.through_server_seq, latest);
+        assert_eq!(loaded.ciphertext, ciphertext);
+        assert_eq!(loaded.nonce, nonce);
+        assert_eq!(loaded.key_version, 1);
+
+        let updated_ciphertext =
+            br#"{"v":1,"device_id":"desktop-1","playing":false,"position_ms":43000}"#;
+        let updated = db
+            .put_snapshot(&NewSyncSnapshot {
+                user_id: user,
+                device_id: "desktop-1",
+                kind,
+                through_server_seq: latest + 1,
+                ciphertext: updated_ciphertext,
+                nonce: &[8; 12],
+                key_version: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated.through_server_seq, latest + 1);
+        let reloaded = db.get_snapshot(user, kind).await.unwrap().unwrap();
+        assert_eq!(reloaded.ciphertext, updated_ciphertext);
+
+        let shared = db
+            .put_snapshot(&NewSyncSnapshot {
+                user_id: user,
+                device_id: "desktop-1",
+                kind: "queue-handoff-v1",
+                through_server_seq: latest,
+                ciphertext,
+                nonce: &nonce,
+                key_version: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(shared.kind, "queue-handoff-v1");
+        assert!(
+            db.get_snapshot(user, "queue-handoff-v1:phone-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let loaded_shared = db
+            .get_snapshot(user, "queue-handoff-v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_shared.ciphertext, ciphertext);
+        let loaded_device = db.get_snapshot(user, kind).await.unwrap().unwrap();
+        assert_eq!(loaded_device.ciphertext, updated_ciphertext);
+    }
+
+    #[tokio::test]
     async fn a_reader_following_the_cursor_sees_every_concurrent_push() {
         let Some(db) = test_db().await else { return };
         let user = test_user(&db).await;
@@ -1249,5 +1997,153 @@ pub(crate) mod tests {
         }
         follow(&mut cursor).await;
         assert_eq!(seen.len(), 8 * 40);
+    }
+
+    fn snapshot<'a>(
+        user_id: Uuid,
+        device_id: &'a str,
+        kind: &'a str,
+        payload: &'a [u8],
+    ) -> NewSyncSnapshot<'a> {
+        NewSyncSnapshot {
+            user_id,
+            device_id,
+            kind,
+            through_server_seq: 1,
+            ciphertext: payload,
+            nonce: &[2],
+            key_version: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_snapshot_write_with_matching_timestamp_succeeds() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let first = db
+            .put_snapshot(&snapshot(user, "phone", "profile", &[1]))
+            .await
+            .unwrap();
+        let expected = first.updated_at.timestamp_millis() as u64;
+
+        let second = db
+            .put_snapshot_conditional(&snapshot(user, "desktop", "profile", &[9]), Some(expected))
+            .await
+            .unwrap();
+
+        assert_eq!(second.ciphertext, vec![9]);
+        assert_eq!(second.device_id, "desktop");
+        assert!(second.updated_at.timestamp_millis() as u64 > expected);
+    }
+
+    #[tokio::test]
+    async fn conditional_snapshot_write_with_stale_timestamp_conflicts() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let first = db
+            .put_snapshot(&snapshot(user, "phone", "profile", &[1]))
+            .await
+            .unwrap();
+        let stale = first.updated_at.timestamp_millis() as u64 - 1;
+
+        let result = db
+            .put_snapshot_conditional(&snapshot(user, "desktop", "profile", &[9]), Some(stale))
+            .await;
+
+        assert!(matches!(result, Err(DbError::SnapshotConflict)));
+        let stored = db.get_snapshot(user, "profile").await.unwrap().unwrap();
+        assert_eq!(stored.ciphertext, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn conditional_snapshot_write_without_existing_snapshot_conflicts() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+
+        let result = db
+            .put_snapshot_conditional(&snapshot(user, "phone", "profile", &[1]), Some(0))
+            .await;
+
+        assert!(matches!(result, Err(DbError::SnapshotConflict)));
+        assert!(db.get_snapshot(user, "profile").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn unconditional_snapshot_write_still_overwrites() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        db.put_snapshot(&snapshot(user, "phone", "profile", &[1]))
+            .await
+            .unwrap();
+
+        let second = db
+            .put_snapshot(&snapshot(user, "desktop", "profile", &[9]))
+            .await
+            .unwrap();
+
+        assert_eq!(second.ciphertext, vec![9]);
+        let stored = db.get_snapshot(user, "profile").await.unwrap().unwrap();
+        assert_eq!(stored.ciphertext, vec![9]);
+    }
+
+    #[tokio::test]
+    async fn unconditional_write_invalidates_a_held_timestamp() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let first = db
+            .put_snapshot(&snapshot(user, "phone", "profile", &[1]))
+            .await
+            .unwrap();
+        let held = first.updated_at.timestamp_millis() as u64;
+
+        // Back-to-back overwrites can land in the same millisecond; each must
+        // still move the timestamp so a client holding `held` is rejected.
+        for payload in [[2u8], [3u8], [4u8]] {
+            let next = db
+                .put_snapshot(&snapshot(user, "desktop", "profile", &payload))
+                .await
+                .unwrap();
+            assert!(next.updated_at.timestamp_millis() as u64 > held);
+        }
+
+        let stale = db
+            .put_snapshot_conditional(&snapshot(user, "phone", "profile", &[9]), Some(held))
+            .await;
+        assert!(matches!(stale, Err(DbError::SnapshotConflict)));
+        let stored = db.get_snapshot(user, "profile").await.unwrap().unwrap();
+        assert_eq!(stored.ciphertext, vec![4]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_conditional_snapshot_writers_have_one_winner() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let first = db
+            .put_snapshot(&snapshot(user, "phone", "profile", &[1]))
+            .await
+            .unwrap();
+        let expected = first.updated_at.timestamp_millis() as u64;
+
+        let spawn_writer = |device: &'static str, payload: &'static [u8]| {
+            let db = db.clone();
+            tokio::spawn(async move {
+                db.put_snapshot_conditional(
+                    &snapshot(user, device, "profile", payload),
+                    Some(expected),
+                )
+                .await
+            })
+        };
+        let (left, right) =
+            tokio::join!(spawn_writer("phone", &[7]), spawn_writer("desktop", &[8]));
+        let results = [left.unwrap(), right.unwrap()];
+
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        let conflicts = results
+            .iter()
+            .filter(|r| matches!(r, Err(DbError::SnapshotConflict)))
+            .count();
+        assert_eq!(winners, 1);
+        assert_eq!(conflicts, 1);
     }
 }

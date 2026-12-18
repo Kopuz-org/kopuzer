@@ -12,7 +12,7 @@ use kopuzer_server::auth::oauth::OAuthVerifier;
 use kopuzer_server::auth::passkey::PasskeyService;
 use kopuzer_server::config::{
     Config, JwtConfig, LockerConfig, LockerStorageBackend, OAuthConfig, PasskeyConfig,
-    RateLimitConfig, TelemetryConfig,
+    RateLimitConfig, ScrobbleConfig, TelemetryConfig, TranscodeConfig,
 };
 use kopuzer_server::db::Database;
 use kopuzer_server::grpc::AppState;
@@ -66,11 +66,19 @@ async fn setup(quota_bytes: u64, max_track_bytes: u64) -> Option<TestEnv> {
     let tmp_dir = root.join("tmp");
     let locker_config = LockerConfig {
         backend: LockerStorageBackend::Local,
-        data_dir,
+        data_dir: data_dir.clone(),
         tmp_dir,
         max_track_bytes,
         quota_bytes,
         s3: None,
+        transcode: TranscodeConfig {
+            enabled: true,
+            ffmpeg_path: "ffmpeg".to_string(),
+            cache_dir: data_dir.join("transcodes"),
+            cache_max_bytes: 256 * 1024 * 1024,
+            timeout: Duration::from_secs(30),
+            max_concurrent: 2,
+        },
     };
     let rate_limit = RateLimitConfig {
         max_login_attempts: 3,
@@ -109,6 +117,7 @@ async fn setup(quota_bytes: u64, max_track_bytes: u64) -> Option<TestEnv> {
             prometheus_metrics_enabled: false,
             json_logs: false,
         },
+        scrobble: ScrobbleConfig::default(),
     };
     let oauth = OAuthVerifier::new(OAuthConfig::default()).expect("oauth");
     let passkeys = PasskeyService::new(&passkey_config).expect("passkeys");

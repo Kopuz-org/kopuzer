@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -17,6 +17,7 @@ pub struct Config {
     pub passkey: PasskeyConfig,
     pub locker: LockerConfig,
     pub telemetry: TelemetryConfig,
+    pub scrobble: ScrobbleConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +98,58 @@ pub struct LockerConfig {
     pub max_track_bytes: u64,
     pub quota_bytes: u64,
     pub s3: Option<LockerS3Config>,
+    pub transcode: TranscodeConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscodeConfig {
+    pub enabled: bool,
+    pub ffmpeg_path: String,
+    pub cache_dir: PathBuf,
+    pub cache_max_bytes: u64,
+    pub timeout: Duration,
+    /// ffmpeg jobs allowed at once. Each job also holds one database
+    /// connection for its whole run, so this bounds both CPU and pool use.
+    pub max_concurrent: usize,
+}
+
+impl TranscodeConfig {
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>, data_dir: &Path) -> Result<Self> {
+        let enabled = bool_lookup(&lookup, "TRANSCODE_ENABLED", true);
+        let ffmpeg_path = lookup("FFMPEG_PATH")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "ffmpeg".to_string());
+        let cache_dir = lookup("TRANSCODE_CACHE_DIR")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("transcodes"));
+        let cache_max_bytes = parse_u64_lookup(
+            &lookup,
+            "TRANSCODE_CACHE_MAX_BYTES",
+            10 * 1024 * 1024 * 1024,
+        )?;
+        if cache_max_bytes == 0 {
+            bail!("TRANSCODE_CACHE_MAX_BYTES must be greater than 0");
+        }
+        let timeout_secs = parse_u64_lookup(&lookup, "TRANSCODE_TIMEOUT_SECS", 120)?;
+        if timeout_secs < 1 {
+            bail!("TRANSCODE_TIMEOUT_SECS must be at least 1");
+        }
+        let max_concurrent = parse_u64_lookup(&lookup, "TRANSCODE_MAX_CONCURRENT", 2)?;
+        if max_concurrent < 1 {
+            bail!("TRANSCODE_MAX_CONCURRENT must be at least 1");
+        }
+        Ok(Self {
+            enabled,
+            ffmpeg_path,
+            cache_dir,
+            cache_max_bytes,
+            timeout: Duration::from_secs(timeout_secs),
+            max_concurrent: usize::try_from(max_concurrent).unwrap_or(usize::MAX),
+        })
+    }
 }
 
 impl LockerConfig {
@@ -173,6 +226,8 @@ impl LockerConfig {
             }
         };
 
+        let transcode = TranscodeConfig::from_lookup(&lookup, &data_dir)?;
+
         Ok(Self {
             backend,
             data_dir,
@@ -180,6 +235,7 @@ impl LockerConfig {
             max_track_bytes,
             quota_bytes,
             s3,
+            transcode,
         })
     }
 }
@@ -193,6 +249,38 @@ pub struct TelemetryConfig {
     pub service_name: String,
     pub prometheus_metrics_enabled: bool,
     pub json_logs: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScrobbleConfig {
+    /// Spawn the background delivery worker on server startup.
+    pub enabled: bool,
+    pub lastfm_api_key: String,
+    pub lastfm_api_secret: String,
+    pub lastfm_base_url: String,
+    pub listenbrainz_base_url: String,
+    pub retry_base_secs: u64,
+    pub retry_max_secs: u64,
+    pub max_attempts: u32,
+    pub worker_interval_secs: u64,
+    pub batch_size: u32,
+}
+
+impl Default for ScrobbleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            lastfm_api_key: String::new(),
+            lastfm_api_secret: String::new(),
+            lastfm_base_url: "https://ws.audioscrobbler.com/2.0/".to_string(),
+            listenbrainz_base_url: "https://api.listenbrainz.org/1/submit-listens".to_string(),
+            retry_base_secs: 30,
+            retry_max_secs: 6 * 3600,
+            max_attempts: 8,
+            worker_interval_secs: 15,
+            batch_size: 50,
+        }
+    }
 }
 
 impl Config {
@@ -269,6 +357,21 @@ impl Config {
                 service_name: env_or("OTEL_SERVICE_NAME", "kopuzer"),
                 prometheus_metrics_enabled: bool_env("PROMETHEUS_METRICS_ENABLED", otel_enabled),
                 json_logs: bool_env("LOG_JSON", false),
+            },
+            scrobble: ScrobbleConfig {
+                enabled: bool_env("SCROBBLE_RELAY_ENABLED", true),
+                lastfm_api_key: env_or("LASTFM_API_KEY", ""),
+                lastfm_api_secret: env_or("LASTFM_API_SECRET", ""),
+                lastfm_base_url: env_or("LASTFM_BASE_URL", "https://ws.audioscrobbler.com/2.0/"),
+                listenbrainz_base_url: env_or(
+                    "LISTENBRAINZ_BASE_URL",
+                    "https://api.listenbrainz.org/1/submit-listens",
+                ),
+                retry_base_secs: u64_env("SCROBBLE_RETRY_BASE_SECS", 30),
+                retry_max_secs: u64_env("SCROBBLE_RETRY_MAX_SECS", 6 * 3600),
+                max_attempts: u32_env("SCROBBLE_MAX_ATTEMPTS", 8).max(1),
+                worker_interval_secs: u64_env("SCROBBLE_WORKER_INTERVAL_SECS", 15).max(1),
+                batch_size: u32_env("SCROBBLE_BATCH_SIZE", 50).max(1),
             },
         })
     }
@@ -369,6 +472,42 @@ mod tests {
         assert_eq!(cfg.quota_bytes, 10 * 1024 * 1024 * 1024);
         assert_eq!(cfg.max_track_bytes, 512 * 1024 * 1024);
         assert!(cfg.s3.is_none());
+        assert!(cfg.transcode.enabled);
+        assert_eq!(cfg.transcode.ffmpeg_path, "ffmpeg");
+        assert_eq!(
+            cfg.transcode.cache_dir,
+            PathBuf::from("./data/locker/transcodes")
+        );
+        assert_eq!(cfg.transcode.cache_max_bytes, 10 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.transcode.timeout, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn transcode_config_parses_overrides_and_validates_limits() {
+        let cfg = locker_from(&[
+            ("LOCKER_DATA_DIR", "/srv/locker"),
+            ("TRANSCODE_ENABLED", "false"),
+            ("FFMPEG_PATH", "/usr/local/bin/ffmpeg"),
+            ("TRANSCODE_CACHE_MAX_BYTES", "12345"),
+            ("TRANSCODE_TIMEOUT_SECS", "5"),
+        ])
+        .unwrap();
+        assert!(!cfg.transcode.enabled);
+        assert_eq!(cfg.transcode.ffmpeg_path, "/usr/local/bin/ffmpeg");
+        assert_eq!(
+            cfg.transcode.cache_dir,
+            PathBuf::from("/srv/locker/transcodes")
+        );
+        assert_eq!(cfg.transcode.cache_max_bytes, 12345);
+        assert_eq!(cfg.transcode.timeout, Duration::from_secs(5));
+
+        let cfg = locker_from(&[("TRANSCODE_CACHE_DIR", "/var/cache/kopuzer")]).unwrap();
+        assert_eq!(cfg.transcode.cache_dir, PathBuf::from("/var/cache/kopuzer"));
+
+        assert!(locker_from(&[("TRANSCODE_CACHE_MAX_BYTES", "0")]).is_err());
+        assert!(locker_from(&[("TRANSCODE_CACHE_MAX_BYTES", "lots")]).is_err());
+        assert!(locker_from(&[("TRANSCODE_TIMEOUT_SECS", "0")]).is_err());
+        assert!(locker_from(&[("TRANSCODE_TIMEOUT_SECS", "nope")]).is_err());
     }
 
     #[test]
