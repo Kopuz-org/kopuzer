@@ -7,6 +7,7 @@ use axum::http::header::{self, HeaderName, HeaderValue};
 use kopuzer_proto::FILE_DESCRIPTOR_SET;
 use kopuzer_proto::v1::auth_service_server::AuthServiceServer;
 use kopuzer_proto::v1::backup_service_server::BackupServiceServer;
+use kopuzer_proto::v1::family_service_server::FamilyServiceServer;
 use kopuzer_proto::v1::jam_service_server::JamServiceServer;
 use kopuzer_proto::v1::library_service_server::LibraryServiceServer;
 use kopuzer_proto::v1::locker_service_server::LockerServiceServer;
@@ -26,9 +27,11 @@ use kopuzer_server::auth::oauth::OAuthVerifier;
 use kopuzer_server::auth::passkey::PasskeyService;
 use kopuzer_server::config::Config;
 use kopuzer_server::db::Database;
+use kopuzer_server::family::FamilyService;
 use kopuzer_server::grpc::AppState;
 use kopuzer_server::grpc::auth::AuthGrpc;
 use kopuzer_server::grpc::backup::BackupGrpc;
+use kopuzer_server::grpc::family::FamilyGrpc;
 use kopuzer_server::grpc::jam::JamGrpc;
 use kopuzer_server::grpc::library::LibraryGrpc;
 use kopuzer_server::grpc::locker::LockerGrpc;
@@ -73,6 +76,7 @@ async fn main() -> Result<()> {
     let passkeys = PasskeyService::new(&config.passkey)?;
     let metrics = Arc::new(Metrics::new()?);
     let locker = Locker::new(db.clone(), &config.locker, Arc::clone(&metrics))?;
+    let family = FamilyService::new(db.clone(), locker.clone(), config.family.clone());
     let library = Arc::new(SelfHostLibrary::from_config(&config.self_host)?);
 
     let state = AppState {
@@ -82,6 +86,7 @@ async fn main() -> Result<()> {
         oauth,
         passkeys,
         locker,
+        family,
         metrics,
         library,
     };
@@ -194,6 +199,9 @@ async fn main() -> Result<()> {
         .set_serving::<LockerServiceServer<LockerGrpc>>()
         .await;
     health_reporter
+        .set_serving::<FamilyServiceServer<FamilyGrpc>>()
+        .await;
+    health_reporter
         .set_serving::<MetadataServiceServer<MetadataGrpc>>()
         .await;
     health_reporter
@@ -237,6 +245,7 @@ async fn main() -> Result<()> {
         )))
         .add_service(JamServiceServer::new(JamGrpc::new(state.clone())))
         .add_service(LockerServiceServer::new(LockerGrpc::new(state.clone())))
+        .add_service(FamilyServiceServer::new(FamilyGrpc::new(state.clone())))
         .add_service(MetadataServiceServer::new(metadata_grpc))
         .add_service(StatsServiceServer::new(StatsGrpc::new(state.clone())))
         .add_service(SocialServiceServer::new(SocialGrpc::new(state.clone())))

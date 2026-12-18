@@ -1459,8 +1459,8 @@ mod tests {
 
     use crate::auth::mint_access_token;
     use crate::config::{
-        BackupConfig, Config, JwtConfig, MetadataConfig, OAuthConfig, PairingConfig, PasskeyConfig,
-        RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, StatsConfig,
+        BackupConfig, Config, FamilyConfig, JwtConfig, MetadataConfig, OAuthConfig, PairingConfig,
+        PasskeyConfig, RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, StatsConfig,
         TelemetryConfig,
     };
     use crate::db::Database;
@@ -1707,6 +1707,7 @@ mod tests {
                 rp_name: "Kopuz".into(),
             },
             locker: crate::config::LockerConfig::for_test(),
+            family: FamilyConfig::default(),
             stats: StatsConfig {
                 recap_share_ttl_secs: 3600,
             },
@@ -1757,6 +1758,8 @@ mod tests {
         );
         let locker = crate::locker::Locker::new(db.clone(), &config.locker, Arc::clone(&metrics))
             .expect("locker service");
+        let family =
+            crate::family::FamilyService::new(db.clone(), locker.clone(), config.family.clone());
         let state = AppState {
             config: Arc::new(config),
             db,
@@ -1764,6 +1767,7 @@ mod tests {
             oauth,
             passkeys,
             locker,
+            family,
             metrics,
             library,
         };

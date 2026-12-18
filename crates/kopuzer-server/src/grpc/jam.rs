@@ -838,9 +838,9 @@ mod tests {
     use crate::auth::oauth::OAuthVerifier;
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
-        BackupConfig, Config, JwtConfig, LockerConfig, MetadataConfig, OAuthConfig, PairingConfig,
-        PasskeyConfig, RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, StatsConfig,
-        TelemetryConfig,
+        BackupConfig, Config, FamilyConfig, JwtConfig, LockerConfig, MetadataConfig, OAuthConfig,
+        PairingConfig, PasskeyConfig, RateLimitConfig, ScrobbleConfig, SelfHostConfig,
+        SocialConfig, StatsConfig, TelemetryConfig,
     };
     use crate::db::tests::{test_db, test_user};
     use crate::locker::Locker;
@@ -900,6 +900,7 @@ mod tests {
             oauth: OAuthConfig::default(),
             passkey: passkey.clone(),
             locker: LockerConfig::for_test(),
+            family: FamilyConfig::default(),
             stats: StatsConfig {
                 recap_share_ttl_secs: 3600,
             },
@@ -940,6 +941,8 @@ mod tests {
         let library = Arc::new(SelfHostLibrary::from_config(&config.self_host).ok()?);
         let metrics = Arc::new(Metrics::new().ok()?);
         let locker = Locker::new(db.clone(), &config.locker, Arc::clone(&metrics)).ok()?;
+        let family =
+            crate::family::FamilyService::new(db.clone(), locker.clone(), config.family.clone());
         Some(AppState {
             config: Arc::new(config),
             db,
@@ -947,6 +950,7 @@ mod tests {
             oauth: OAuthVerifier::new(OAuthConfig::default()).ok()?,
             passkeys: PasskeyService::new(&passkey).ok()?,
             locker,
+            family,
             metrics,
             library,
         })

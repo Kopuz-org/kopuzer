@@ -27,6 +27,8 @@ data:
   LOCKER_S3_BUCKET: {{ .Values.config.locker.s3.bucket | quote }}
   LOCKER_S3_REGION: {{ .Values.config.locker.s3.region | quote }}
   LOCKER_S3_PATH_STYLE: {{ .Values.config.locker.s3.pathStyle | quote }}
+  FAMILY_MAX_MEMBERS: {{ .Values.config.family.maxMembers | quote }}
+  FAMILY_INVITE_TTL_SECS: {{ .Values.config.family.inviteTtlSecs | quote }}
   OTEL_ENABLED: {{ .Values.config.telemetry.otelEnabled | quote }}
   OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.config.telemetry.otlpEndpoint | quote }}
   OTEL_SERVICE_NAME: {{ .Values.config.telemetry.serviceName | quote }}

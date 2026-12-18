@@ -11,7 +11,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "50051:50051" # gRPC (Auth, Sync, Backup, RemoteControl, Jam, Locker, Metadata, Library, Pairing, Social, Scrobble, Stats) over HTTP/2 and gRPC-web
+      - "50051:50051" # gRPC (Auth, Sync, Backup, RemoteControl, Jam, Locker, Family, Metadata, Library, Pairing, Social, Scrobble, Stats) over HTTP/2 and gRPC-web
       - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks, playlist shares, recap shares, web player)
     volumes:
       - locker_data:/var/lib/kopuzer/locker
@@ -63,6 +63,10 @@ services:
       LOCKER_S3_ACCESS_KEY: ${LOCKER_S3_ACCESS_KEY:-}
       LOCKER_S3_SECRET_KEY: ${LOCKER_S3_SECRET_KEY:-}
       LOCKER_S3_PATH_STYLE: ${LOCKER_S3_PATH_STYLE:-true}
+      # Family / household accounts
+      FAMILY_MAX_MEMBERS: ${FAMILY_MAX_MEMBERS:-12}
+      FAMILY_INVITE_TTL_SECS: ${FAMILY_INVITE_TTL_SECS:-86400}
+
       # Transcoding: ffmpeg is installed in the image; cache shares the locker volume
       TRANSCODE_ENABLED: ${TRANSCODE_ENABLED:-true}
       FFMPEG_PATH: ${FFMPEG_PATH:-ffmpeg}

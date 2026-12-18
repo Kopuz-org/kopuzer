@@ -398,9 +398,9 @@ mod tests {
     use crate::auth::oauth::OAuthVerifier;
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
-        BackupConfig, Config, JwtConfig, LockerConfig, MetadataConfig, OAuthConfig, PairingConfig,
-        PasskeyConfig, RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, StatsConfig,
-        TelemetryConfig,
+        BackupConfig, Config, FamilyConfig, JwtConfig, LockerConfig, MetadataConfig, OAuthConfig,
+        PairingConfig, PasskeyConfig, RateLimitConfig, ScrobbleConfig, SelfHostConfig,
+        SocialConfig, StatsConfig, TelemetryConfig,
     };
     use crate::db::Database;
     use crate::grpc::AppState;
@@ -444,6 +444,7 @@ mod tests {
                 rp_name: "Kopuz".into(),
             },
             locker: LockerConfig::for_test(),
+            family: FamilyConfig::default(),
             social: SocialConfig {
                 now_playing_ttl_secs: 600,
                 playlist_share_ttl_secs: 90 * 24 * 60 * 60,
@@ -491,6 +492,8 @@ mod tests {
         let db = Database::test_lazy();
         let locker =
             Locker::new(db.clone(), &config.locker, Arc::clone(&metrics)).expect("locker service");
+        let family =
+            crate::family::FamilyService::new(db.clone(), locker.clone(), config.family.clone());
         let state = AppState {
             config: Arc::new(config),
             db,
@@ -498,6 +501,7 @@ mod tests {
             oauth,
             passkeys,
             locker,
+            family,
             metrics,
             library,
         };

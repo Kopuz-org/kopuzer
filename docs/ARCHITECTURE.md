@@ -4,17 +4,18 @@ This document specifies the system architecture, wire contracts, security bounda
 
 ## 1. System Overview & Goals
 
-Kopuzer provides nine capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
+Kopuzer provides ten capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
 
 1. **End-to-End Encrypted State Sync (`SyncService`):** Lossless synchronization of listening logs, favorites, playlists, playlist folders, settings, and queue handoff snapshots across desktop and mobile devices, even when devices are never online simultaneously.
 2. **Anywhere Remote Control (`RemoteControlService`):** Encrypted bidirectional command relay between a user's online Kopuz daemons over any network (Wi-Fi or cellular) without NAT traversal or port forwarding.
 3. **Listen-Together Jam Rooms (`JamService`):** Real-time shared listening rooms with server-authoritative playback clocks and portable cross-backend track descriptors.
 4. **Music Locker (`LockerService`):** Per-user private uploads of audio files stored in S3/MinIO (or a local filesystem backend for development) and streamed to any of the user's devices with range requests, content-hash deduplication, and per-user quotas.
-5. **Shared Metadata Cache (`MetadataService`):** Server-side caching of public lyrics, cover art, and MusicBrainz recording metadata so devices share one copy and stay within upstream rate limits.
-6. **Opt-in Listening Stats and Recaps (`StatsService`):** Users who explicitly opt in can record plaintext listen metadata and fetch monthly/yearly recaps, top artists, tracks, and albums, plus expiring public share cards.
-7. **Opt-In Social Features (`SocialService`):** Friends, profile discovery, friend-only now-playing presence, encrypted playlist share links, and public Jam room discovery. Nothing is shared unless the user explicitly enables it.
-8. **Self-Host Music Library (`LibraryService`):** Optional scanning and streaming of a local music folder for NAS and home-server deployments, sharing the same accounts, devices, and sync state as the rest of Kopuzer.
-9. **Opt-in Scrobble Relay (`ScrobbleService`):** Optional server-side forwarding of plaintext listens to Last.fm and ListenBrainz with queued retries, so offline devices do not lose scrobbles and service tokens live in one place.
+5. **Family & Household Accounts (`FamilyService`):** Shared household libraries on top of the music locker or self-host mode, with separate member profiles, roles, single-use invites, opt-in locker sharing, and optional parental controls.
+6. **Shared Metadata Cache (`MetadataService`):** Server-side caching of public lyrics, cover art, and MusicBrainz recording metadata so devices share one copy and stay within upstream rate limits.
+7. **Opt-in Listening Stats and Recaps (`StatsService`):** Users who explicitly opt in can record plaintext listen metadata and fetch monthly/yearly recaps, top artists, tracks, and albums, plus expiring public share cards.
+8. **Opt-In Social Features (`SocialService`):** Friends, profile discovery, friend-only now-playing presence, encrypted playlist share links, and public Jam room discovery. Nothing is shared unless the user explicitly enables it.
+9. **Self-Host Music Library (`LibraryService`):** Optional scanning and streaming of a local music folder for NAS and home-server deployments, sharing the same accounts, devices, and sync state as the rest of Kopuzer.
+10. **Opt-in Scrobble Relay (`ScrobbleService`):** Optional server-side forwarding of plaintext listens to Last.fm and ListenBrainz with queued retries, so offline devices do not lose scrobbles and service tokens live in one place.
 
 ### Design Principles
 
@@ -56,7 +57,7 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC + HTTP/1.1 gRPC-web | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LockerService`, `MetadataService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1`, and gRPC-web browser access |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC + HTTP/1.1 gRPC-web | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LockerService`, `FamilyService`, `MetadataService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1`, and gRPC-web browser access |
 | `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page), public `/recap/{token}` and `/recap/{token}.svg` share cards, and the web player static assets (`/`, `/app.js`, `/styles.css`, `/favicon.ico`) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
@@ -72,6 +73,7 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
 | `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream`, `SendJamFrame`, `WatchJamRoom` | Bidi stream (`JamStream`), server stream (`WatchJamRoom`) | Bearer JWT |
 | `LockerService` | `UploadTrack`, `ListTracks`, `GetTrack`, `DeleteTrack`, `StreamTrack`, `GetUsage` | Client stream (`UploadTrack`), server stream (`StreamTrack`) | Bearer JWT |
+| `FamilyService` | `CreateFamily`, `GetFamily`, `UpdateFamily`, `DeleteFamily`, `CreateInvite`, `JoinFamily`, `LeaveFamily`, `RemoveMember`, `UpdateMember`, `SetParentalControls`, `GetParentalControls`, `ListFamilyTracks`, `StreamFamilyTrack` | Server stream (`StreamFamilyTrack`) | Bearer JWT |
 | `MetadataService` | `GetLyrics`, `GetCoverArt`, `GetTrackMetadata` | Unary | Bearer JWT |
 | `LibraryService` | `ListTracks`, `GetTrack`, `StreamTrack`, `Rescan`, `GetStats` | Server stream (`StreamTrack`) | Bearer JWT |
 | `PairingService` | `CreatePairingSession`, `GetPairingSession`, `CompletePairing` | Unary | Bearer JWT (session owner) |
@@ -307,7 +309,47 @@ Configuration is validated at startup: `s3` requires endpoint, bucket, access ke
 | `TRANSCODE_TIMEOUT_SECS` | `120` | Per-transcode timeout, minimum 1 |
 | `TRANSCODE_MAX_CONCURRENT` | `2` | ffmpeg jobs run at once; more wait. Each job holds one DB connection while it runs, minimum 1 |
 
-## 9. Shared Metadata Cache (`MetadataService`)
+## 9. Family & Household Accounts (`FamilyService`)
+
+Households share a music library across separate Kopuz profiles. Every RPC requires a Bearer JWT, and a user belongs to at most one family at a time.
+
+### Family Model and Member Isolation
+
+- **Separate accounts:** Every family member is a distinct Kopuz user account with its own user ID, devices, and E2EE sync state. Favorites, listening history, playlists, and settings stay isolated per `user_id` because they are synced under that member's own account key.
+- **Family display overrides:** `FamilyMember.profile_name` (max 80 chars) and `avatar_url` (max 512 chars) are family-level display overrides only. `profile_name` falls back to the account `display_name` in `owner_display_name`; an empty avatar override falls back to the account avatar.
+- **Roles:** `OWNER`, `ADULT`, and `CHILD`. A family has exactly one owner. The owner can rename the family, delete it, change roles, transfer ownership, remove non-owners, edit non-owner profiles and sharing, and manage parental controls. Adults can rename the family, create invites, remove non-owner members, and manage parental controls, but cannot delete the family, change roles, or remove the owner. Children cannot invite, remove, or manage controls. Any member can update their own profile and sharing.
+- **Ownership transfer:** `UpdateMember` with `update_role = true` and `role = FAMILY_ROLE_OWNER` transfers ownership to another member who is currently an `ADULT`; the outgoing owner becomes an `ADULT` in the same transaction.
+- **Leaving and removal:** An owner with remaining members must transfer ownership or remove them before leaving; the last member leaving deletes the family. `RemoveMember` cannot target the owner or yourself (use `LeaveFamily`).
+
+### Invites and Limits
+
+- Codes are 8 characters drawn from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`, single-use, and expire after `FAMILY_INVITE_TTL_SECS` (default `86400`, minimum `60`).
+- `CreateInvite` is available to owners and adults. `FAMILY_ROLE_UNSPECIFIED` defaults to `ADULT`; `FAMILY_ROLE_OWNER` is coerced to `ADULT`; `CHILD` is allowed.
+- A family holds at most 50 unused invites at once; expired ones are purged when a new invite is created, and the 51st pending invite returns `RESOURCE_EXHAUSTED`.
+- An invite carries its creator's authority: if the creator leaves, is removed, or is changed to `CHILD`, their pending invites return `NOT_FOUND` on join.
+- `JoinFamily` validates the code, expiry, single-use state, caller's current family membership, and `FAMILY_MAX_MEMBERS` (default `12`, minimum `2`) inside one transaction with row locks on the invite and family rows. Concurrent joins with the same code therefore succeed for exactly one caller.
+
+### Shared Libraries
+
+- Locker sharing is opt-in per member: `share_locker` defaults to `false`. `ListFamilyTracks` returns tracks owned by members of the caller's family with `share_locker = true`; a member's own tracks appear in the family listing only when their own `share_locker` is also `true`.
+- Results are ordered newest first by `(created_at DESC, id DESC)`, with `limit` defaulting to `100` and capped at `500`, and an opaque keyset `page_token`.
+- `StreamFamilyTrack` accepts a track when the caller owns it or the owner shares their locker and both are in the same family; otherwise it returns `NOT_FOUND`. It validates parental controls before delegating to the locker's range streaming and on-demand transcoding. As in `LockerService`, `STREAM_QUALITY_UNSPECIFIED` and `STREAM_QUALITY_ORIGINAL` serve the stored bytes, and the Opus/AAC qualities are transcoded on demand.
+
+### Parental Controls
+
+- Controls are stored per child member and can be set by the owner or an adult. They are enforced only while the member's role is `CHILD`, and changing a child to `ADULT` deletes their stored controls, so a later demotion starts from defaults. Reading is allowed for the child themselves or for an owner/adult in the same family; owner/adult self-reads return defaults.
+- `allow_explicit = false` hides explicit tracks from that child's `ListFamilyTracks` results and rejects explicit tracks in `StreamFamilyTrack` with `PERMISSION_DENIED`.
+- `allowed_start_minute_utc` and `allowed_end_minute_utc` are UTC minutes in `0..=1440`. Both `0` means all day; otherwise the window is `[start, end)` and wraps across midnight when `start > end`. Streaming outside the window returns `PERMISSION_DENIED` (`outside allowed hours`). Equal non-zero start and end values are rejected.
+- `max_track_duration_ms` is stored and returned (`0` means unlimited). Locker track metadata does not carry duration yet, so this limit is informational until duration metadata is added to the locker contract.
+
+### Family Configuration
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `FAMILY_MAX_MEMBERS` | `12` | Maximum members per family, minimum `2` |
+| `FAMILY_INVITE_TTL_SECS` | `86400` | Invite lifetime in seconds, minimum `60` |
+
+## 10. Shared Metadata Cache (`MetadataService`)
 
 `MetadataService` is a shared, server-side cache in front of three public catalog providers. Every RPC requires a Bearer JWT (`AppState::authenticate`), validates that search keys are present and bounded in length (text fields at most 512 bytes, MBIDs at most 128 bytes, ISRCs at most 32 bytes), and returns `INVALID_ARGUMENT` on bad input. When `METADATA_CACHE_ENABLED=false`, RPCs return `FAILED_PRECONDITION` after authentication and make no outbound requests.
 
@@ -335,7 +377,7 @@ Cache keys are namespaced by kind and normalized (trimmed, case-folded, whitespa
 
 `METADATA_POSITIVE_TTL_SECS` (default `604800`, 7 days) applies to found results and `METADATA_NEGATIVE_TTL_SECS` (default `3600`, 1 hour) applies to negative markers. Writes use `INSERT ... ON CONFLICT DO UPDATE`, so concurrent misses for the same key are safe: duplicate upstream fetches may occur (single-flight coalescing is not implemented), but each row is replaced atomically with a complete payload and readers never observe partial data.
 
-## 10. Friends, Presence & Sharing (`SocialService`)
+## 11. Friends, Presence & Sharing (`SocialService`)
 
 ### Privacy Defaults
 
@@ -371,7 +413,7 @@ All three privacy booleans live in `social_privacy_settings` and default to `fal
 | `SOCIAL_NOW_PLAYING_TTL_SECS` | `600` | Maximum age of a now-playing row before `GetNowPlaying` reports `found = false` |
 | `PLAYLIST_SHARE_TTL_SECS` | `7776000` (90 days) | Default playlist share lifetime when `expires_in_secs = 0` |
 
-## 11. Self-Host Music Library (`LibraryService`)
+## 12. Self-Host Music Library (`LibraryService`)
 
 Self-host mode turns a Kopuzer instance into a small personal music server for people running it on a NAS or home server: point it at a folder, and every authenticated Kopuz device can browse and stream it from anywhere. Accounts, devices, tokens, remote control, and E2EE sync are shared with the rest of the instance.
 
@@ -409,7 +451,7 @@ Self-host mode turns a Kopuzer instance into a small personal music server for p
 - Stored relative paths are validated to contain only normal components; before streaming, the path is joined to the canonical root, canonicalized, and checked with `starts_with(canonical_root)`, which blocks `..` traversal and symlinks that point outside the root.
 - Mount the music folder read-only in containers (`:ro`); Kopuzer only reads it. Self-host mode is per replica or shared volume, unlike the database-backed sync state.
 
-## 12. Opt-in Listening Stats and Recaps (`StatsService`)
+## 13. Opt-in Listening Stats and Recaps (`StatsService`)
 
 Listening stats are strictly opt-in and off by default because sync is otherwise end-to-end encrypted. Only `RecordListens` carries plaintext listen metadata (`source`, `track_key`, `title`, `artist`, `album`, `duration_ms`, `played_at`, optional ids); all other sync namespaces remain opaque AEAD ciphertexts.
 
@@ -420,7 +462,7 @@ Listening stats are strictly opt-in and off by default because sync is otherwise
 - **Shares:** `CreateRecapShare` freezes the computed recap as JSONB in `recap_shares` under a random 32-byte base64url token and returns `url_path = "/recap/{token}"` with `expires_at_unix_ms`. Links expire after `RECAP_SHARE_TTL_SECS` (default 30 days, minimum 60 seconds); later listens never mutate an existing snapshot. `DeleteRecapShare` removes only the caller's own share. A user may hold at most 50 unexpired recap shares (`RESOURCE_EXHAUSTED` past that); creating a share also deletes that user's expired ones.
 - **Public HTTP:** `GET /recap/{token}` returns an HTML page with a summary and an inline SVG card; `GET /recap/{token}.svg` returns the card as `image/svg+xml`. Both are unauthenticated, return 404 when a token is missing or expired, send `Cache-Control: no-store`, escape all untrusted text, use no external scripts, and never expose the user's email.
 
-## 13. Opt-in Scrobble Relay (`ScrobbleService`)
+## 14. Opt-in Scrobble Relay (`ScrobbleService`)
 
 Devices can submit listens to the hub once and let the server forward them to Last.fm and ListenBrainz with retries. This is opt-in per user and is the one place where listen metadata is stored in plaintext.
 
@@ -445,9 +487,9 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 - **Backoff:** exponential delay starting at `SCROBBLE_RETRY_BASE_SECS` (default 30) for attempt 1, doubling per attempt, capped at `SCROBBLE_RETRY_MAX_SECS` (default 6 hours). After `SCROBBLE_MAX_ATTEMPTS` (default 8) the row becomes `failed`. Delivery failures set `last_error` and keep status `pending` until the next attempt; disabled settings or disabled services fail the row immediately. Worker interval is `SCROBBLE_WORKER_INTERVAL_SECS` (default 15) and batch size is `SCROBBLE_BATCH_SIZE` (default 50).
 - **Configuration:** `LASTFM_API_KEY` and `LASTFM_API_SECRET` supply the hub's Last.fm application credentials. `LASTFM_BASE_URL` and `LISTENBRAINZ_BASE_URL` can point at test doubles.
 
-## 14. Data Model & Redis Keyspace
+## 15. Data Model & Redis Keyspace
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000001_encrypted_backups.sql`, `migrations/20261218000002_music_locker.sql`, `migrations/20261218000003_self_host_library.sql`, `migrations/20261218000005_metadata_cache.sql`, `migrations/20261218000006_scrobble_relay.sql`, `migrations/20261218000007_listening_stats.sql`, `migrations/20261218000008_social.sql`, and `migrations/20261218000009_transcode_cache.sql`)
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000001_encrypted_backups.sql`, `migrations/20261218000002_music_locker.sql`, `migrations/20261218000003_self_host_library.sql`, `migrations/20261218000005_metadata_cache.sql`, `migrations/20261218000006_scrobble_relay.sql`, `migrations/20261218000007_listening_stats.sql`, `migrations/20261218000008_social.sql`, `migrations/20261218000009_transcode_cache.sql`, and `migrations/20261218000010_family_accounts.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -461,6 +503,10 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `jam_rooms` | `id UUID` | Unique `invite_code`, partial public index on `is_public = TRUE` | Persistent Jam room metadata, `is_public` flag, and JSONB playback/queue state |
 | `locker_blobs` | `hash TEXT` | Unique object per hash, `ref_count` | Global content-addressed locker blob metadata |
 | `locker_tracks` | `id UUID` | Index `(user_id, created_at DESC, id DESC)`, index `blob_hash` | Per-user music locker tracks referencing `locker_blobs` |
+| `families` | `id UUID` | `owner_user_id` references `users` | Household metadata and current owner |
+| `family_members` | `(family_id, user_id)` | Unique `user_id` (one family per user), role, profile overrides, `share_locker` | Family memberships and roles |
+| `family_invites` | `code TEXT` | Index `family_id` | Single-use invites with role, expiry, and `used_at` |
+| `family_parental_controls` | `(family_id, user_id)` | Composite FK to `family_members` with cascade | Per-child explicit and allowed-hours controls |
 | `transcode_cache` | `(blob_hash, quality)` | FK to `locker_blobs(hash)` with `ON DELETE CASCADE`, index `last_accessed_at` | Local transcoded output metadata keyed by source blob and stream quality |
 | `metadata_cache` | `cache_key TEXT` | Index `expires_at` | Shared lyrics, cover art, and MusicBrainz cache with positive/negative TTLs |
 | `encrypted_backups` | `id UUID` | Indexes `(user_id, device_id, created_at DESC)` and `(user_id, created_at DESC)` | Retention-capped E2EE full library/settings backups per device |
@@ -493,7 +539,7 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
 
-## 15. Observability & Telemetry (Default OFF)
+## 16. Observability & Telemetry (Default OFF)
 
 Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METRICS_ENABLED` (default mirrors `OTEL_ENABLED`):
 
@@ -516,7 +562,7 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 
-## 16. Deployment & Operations
+## 17. Deployment & Operations
 
 - **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`. The runtime image installs `ffmpeg` so locker transcoding works out of the box.
 - **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources). The music locker uses a local volume by default; S3/MinIO is optional and enabled with `LOCKER_STORAGE_BACKEND=s3` plus the `LOCKER_S3_*` variables. The transcode cache shares the locker volume and is configured with the `TRANSCODE_*` variables. Self-host mode is documented with a commented read-only music volume example and `SELF_HOST_*` environment variables.

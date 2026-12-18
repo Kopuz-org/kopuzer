@@ -196,6 +196,135 @@ pub enum LockerCommitError {
     Sqlx(#[from] sqlx::Error),
 }
 
+pub const FAMILY_ROLE_OWNER: i16 = 1;
+pub const FAMILY_ROLE_ADULT: i16 = 2;
+pub const FAMILY_ROLE_CHILD: i16 = 3;
+/// Unused, unexpired invites a family may hold at once.
+pub const MAX_PENDING_FAMILY_INVITES: i64 = 50;
+
+#[derive(Debug, Clone, FromRow)]
+pub struct FamilyRow {
+    pub id: Uuid,
+    pub name: String,
+    pub owner_user_id: Uuid,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct FamilyMemberRow {
+    pub family_id: Uuid,
+    pub user_id: Uuid,
+    pub role: i16,
+    pub profile_name: String,
+    pub avatar_url: String,
+    pub share_locker: bool,
+    pub joined_at: DateTime<Utc>,
+    pub display_name: String,
+    pub account_avatar_url: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct FamilyMembershipRow {
+    pub family_id: Uuid,
+    pub role: i16,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct FamilyInviteRow {
+    pub code: String,
+    pub family_id: Uuid,
+    pub created_by: Uuid,
+    pub role: i16,
+    pub expires_at: DateTime<Utc>,
+    pub used_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ParentalControlsRow {
+    pub family_id: Uuid,
+    pub user_id: Uuid,
+    pub allow_explicit: bool,
+    pub max_track_duration_ms: i64,
+    pub allowed_start_minute_utc: i32,
+    pub allowed_end_minute_utc: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct FamilyTrackRow {
+    pub id: Uuid,
+    pub owner_user_id: Uuid,
+    pub blob_hash: String,
+    pub object_key: String,
+    pub filename: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub content_type: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub track_number: i32,
+    pub explicit: bool,
+    pub created_at: DateTime<Utc>,
+    pub owner_profile_name: String,
+    pub owner_display_name: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct FamilyTrackAccessRow {
+    pub id: Uuid,
+    pub owner_user_id: Uuid,
+    pub explicit: bool,
+    pub caller_role: i16,
+    pub caller_family_id: Uuid,
+    pub owner_share_locker: bool,
+}
+
+pub struct FamilyMemberUpdate<'a> {
+    pub caller_user_id: Uuid,
+    pub target_user_id: Uuid,
+    pub profile_name: &'a str,
+    pub avatar_url: &'a str,
+    pub update_profile: bool,
+    pub share_locker: bool,
+    pub update_sharing: bool,
+    pub role: Option<i16>,
+    pub update_role: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum FamilyDbError {
+    #[error("not in a family")]
+    NotInFamily,
+    #[error("already in a family")]
+    AlreadyInFamily,
+    #[error("family not found")]
+    FamilyNotFound,
+    #[error("member not found")]
+    MemberNotFound,
+    #[error("permission denied: {0}")]
+    PermissionDenied(&'static str),
+    #[error("invite not found")]
+    InviteNotFound,
+    #[error("invite expired")]
+    InviteExpired,
+    #[error("invite already used")]
+    InviteUsed,
+    #[error("family is full")]
+    FamilyFull,
+    #[error("owner must transfer ownership or remove members before leaving")]
+    OwnerCannotLeave,
+    #[error("use LeaveFamily to remove yourself")]
+    RemoveSelf,
+    #[error("invalid role")]
+    InvalidRole,
+    #[error("too many pending invites")]
+    TooManyInvites,
+    #[error("database error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+}
+
 #[derive(Debug, Clone, FromRow)]
 pub struct MetadataCacheRow {
     pub cache_key: String,
@@ -3151,6 +3280,746 @@ impl Database {
                 .fetch_one(&self.pool)
                 .await?;
         Ok((used_bytes.max(0) as u64, track_count.max(0) as u64))
+    }
+
+    pub async fn get_family_membership(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Option<FamilyMembershipRow>, FamilyDbError> {
+        let row = sqlx::query_as::<_, FamilyMembershipRow>(
+            "SELECT family_id, role FROM family_members WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn create_family(
+        &self,
+        user_id: Uuid,
+        name: &str,
+    ) -> Result<FamilyRow, FamilyDbError> {
+        let mut tx = self.pool.begin().await?;
+        let existing: Option<Uuid> =
+            sqlx::query_scalar("SELECT family_id FROM family_members WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if existing.is_some() {
+            return Err(FamilyDbError::AlreadyInFamily);
+        }
+        let family_id = Uuid::new_v4();
+        let row = sqlx::query_as::<_, FamilyRow>(
+            r#"
+            INSERT INTO families (id, name, owner_user_id)
+            VALUES ($1, $2, $3)
+            RETURNING id, name, owner_user_id, created_at
+            "#,
+        )
+        .bind(family_id)
+        .bind(name)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await;
+
+        let row = match row {
+            Ok(row) => row,
+            Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+                return Err(FamilyDbError::AlreadyInFamily);
+            }
+            Err(error) => return Err(FamilyDbError::Sqlx(error)),
+        };
+
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO family_members (family_id, user_id, role)
+            VALUES ($1, $2, $3)
+            "#,
+        )
+        .bind(family_id)
+        .bind(user_id)
+        .bind(FAMILY_ROLE_OWNER)
+        .execute(&mut *tx)
+        .await;
+
+        if let Err(error) = inserted {
+            if let sqlx::Error::Database(db_err) = &error
+                && db_err.code().as_deref() == Some("23505")
+            {
+                return Err(FamilyDbError::AlreadyInFamily);
+            }
+            return Err(FamilyDbError::Sqlx(error));
+        }
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn get_family_for_user(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Option<(FamilyRow, Vec<FamilyMemberRow>)>, FamilyDbError> {
+        let family = sqlx::query_as::<_, FamilyRow>(
+            r#"
+            SELECT f.id, f.name, f.owner_user_id, f.created_at
+            FROM families f
+            JOIN family_members m ON m.family_id = f.id
+            WHERE m.user_id = $1
+            "#,
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(family) = family else {
+            return Ok(None);
+        };
+        let members = sqlx::query_as::<_, FamilyMemberRow>(
+            r#"
+            SELECT fm.family_id, fm.user_id, fm.role, fm.profile_name, fm.avatar_url,
+                   fm.share_locker, fm.joined_at, u.display_name,
+                   u.avatar_url AS account_avatar_url
+            FROM family_members fm
+            JOIN users u ON u.id = fm.user_id
+            WHERE fm.family_id = $1
+            ORDER BY fm.joined_at ASC, fm.user_id ASC
+            "#,
+        )
+        .bind(family.id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(Some((family, members)))
+    }
+
+    pub async fn rename_family(
+        &self,
+        user_id: Uuid,
+        name: &str,
+    ) -> Result<FamilyRow, FamilyDbError> {
+        let mut tx = self.pool.begin().await?;
+        let membership = sqlx::query_as::<_, FamilyMembershipRow>(
+            "SELECT family_id, role FROM family_members WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(FamilyDbError::NotInFamily)?;
+        if membership.role != FAMILY_ROLE_OWNER && membership.role != FAMILY_ROLE_ADULT {
+            return Err(FamilyDbError::PermissionDenied(
+                "only the owner or an adult can rename the family",
+            ));
+        }
+        let row = sqlx::query_as::<_, FamilyRow>(
+            r#"
+            UPDATE families
+            SET name = $2, updated_at = NOW()
+            WHERE id = $1
+            RETURNING id, name, owner_user_id, created_at
+            "#,
+        )
+        .bind(membership.family_id)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn delete_family(&self, user_id: Uuid) -> Result<(), FamilyDbError> {
+        let mut tx = self.pool.begin().await?;
+        let membership = sqlx::query_as::<_, FamilyMembershipRow>(
+            "SELECT family_id, role FROM family_members WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(FamilyDbError::NotInFamily)?;
+        let owner_user_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT owner_user_id FROM families WHERE id = $1 FOR UPDATE")
+                .bind(membership.family_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if membership.role != FAMILY_ROLE_OWNER || owner_user_id != Some(user_id) {
+            return Err(FamilyDbError::PermissionDenied(
+                "only the family owner can delete the family",
+            ));
+        }
+        sqlx::query("DELETE FROM families WHERE id = $1")
+            .bind(membership.family_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Creates an invite with a caller-supplied code. Returns `Ok(None)` when
+    /// the random code collided so the caller can retry with a fresh one.
+    pub async fn create_family_invite(
+        &self,
+        user_id: Uuid,
+        code: &str,
+        role: i16,
+        expires_at: DateTime<Utc>,
+    ) -> Result<Option<FamilyInviteRow>, FamilyDbError> {
+        let mut tx = self.pool.begin().await?;
+        let membership = sqlx::query_as::<_, FamilyMembershipRow>(
+            "SELECT family_id, role FROM family_members WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(FamilyDbError::NotInFamily)?;
+        if membership.role != FAMILY_ROLE_OWNER && membership.role != FAMILY_ROLE_ADULT {
+            return Err(FamilyDbError::PermissionDenied(
+                "only the owner or an adult can create invites",
+            ));
+        }
+        // Serialize invite creation per family so the pending cap holds, and
+        // drop rows that can never be redeemed before counting.
+        sqlx::query("SELECT 1 FROM families WHERE id = $1 FOR UPDATE")
+            .bind(membership.family_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM family_invites WHERE family_id = $1 AND used_at IS NULL AND expires_at <= NOW()",
+        )
+        .bind(membership.family_id)
+        .execute(&mut *tx)
+        .await?;
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM family_invites WHERE family_id = $1 AND used_at IS NULL",
+        )
+        .bind(membership.family_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if pending >= MAX_PENDING_FAMILY_INVITES {
+            return Err(FamilyDbError::TooManyInvites);
+        }
+        let row = sqlx::query_as::<_, FamilyInviteRow>(
+            r#"
+            INSERT INTO family_invites (code, family_id, created_by, role, expires_at)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (code) DO NOTHING
+            RETURNING code, family_id, created_by, role, expires_at, used_at, created_at
+            "#,
+        )
+        .bind(code)
+        .bind(membership.family_id)
+        .bind(user_id)
+        .bind(role)
+        .bind(expires_at)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn join_family(
+        &self,
+        user_id: Uuid,
+        code: &str,
+        profile_name: &str,
+        max_members: u32,
+    ) -> Result<FamilyRow, FamilyDbError> {
+        let mut tx = self.pool.begin().await?;
+        let invite = sqlx::query_as::<_, FamilyInviteRow>(
+            r#"
+            SELECT code, family_id, created_by, role, expires_at, used_at, created_at
+            FROM family_invites
+            WHERE code = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(code)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(FamilyDbError::InviteNotFound)?;
+        if invite.used_at.is_some() {
+            return Err(FamilyDbError::InviteUsed);
+        }
+        if invite.expires_at <= Utc::now() {
+            return Err(FamilyDbError::InviteExpired);
+        }
+        // An invite carries its creator's authority: once they leave, are
+        // removed or become a child, their pending invites stop working.
+        let creator_can_invite: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM family_members
+                WHERE family_id = $1 AND user_id = $2 AND role IN ($3, $4)
+            )
+            "#,
+        )
+        .bind(invite.family_id)
+        .bind(invite.created_by)
+        .bind(FAMILY_ROLE_OWNER)
+        .bind(FAMILY_ROLE_ADULT)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !creator_can_invite {
+            return Err(FamilyDbError::InviteNotFound);
+        }
+
+        let already_in: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM family_members WHERE user_id = $1)")
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if already_in {
+            return Err(FamilyDbError::AlreadyInFamily);
+        }
+
+        let family = sqlx::query_as::<_, FamilyRow>(
+            r#"
+            SELECT id, name, owner_user_id, created_at
+            FROM families
+            WHERE id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(invite.family_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(FamilyDbError::FamilyNotFound)?;
+
+        let member_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM family_members WHERE family_id = $1")
+                .bind(family.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if member_count >= i64::from(max_members) {
+            return Err(FamilyDbError::FamilyFull);
+        }
+
+        let role = if invite.role == FAMILY_ROLE_OWNER {
+            FAMILY_ROLE_ADULT
+        } else {
+            invite.role
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO family_members (family_id, user_id, role, profile_name)
+            VALUES ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(family.id)
+        .bind(user_id)
+        .bind(role)
+        .bind(profile_name)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE family_invites SET used_at = NOW() WHERE code = $1")
+            .bind(&invite.code)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(family)
+    }
+
+    pub async fn leave_family(&self, user_id: Uuid) -> Result<(), FamilyDbError> {
+        let mut tx = self.pool.begin().await?;
+        let membership = sqlx::query_as::<_, FamilyMembershipRow>(
+            "SELECT family_id, role FROM family_members WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(FamilyDbError::NotInFamily)?;
+        let owner_user_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT owner_user_id FROM families WHERE id = $1 FOR UPDATE")
+                .bind(membership.family_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+        if membership.role == FAMILY_ROLE_OWNER || owner_user_id == Some(user_id) {
+            let member_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM family_members WHERE family_id = $1")
+                    .bind(membership.family_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if member_count > 1 {
+                return Err(FamilyDbError::OwnerCannotLeave);
+            }
+            sqlx::query("DELETE FROM families WHERE id = $1")
+                .bind(membership.family_id)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query("DELETE FROM family_members WHERE family_id = $1 AND user_id = $2")
+                .bind(membership.family_id)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn remove_family_member(
+        &self,
+        caller_user_id: Uuid,
+        target_user_id: Uuid,
+    ) -> Result<(), FamilyDbError> {
+        let mut tx = self.pool.begin().await?;
+        let caller = sqlx::query_as::<_, FamilyMembershipRow>(
+            "SELECT family_id, role FROM family_members WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(caller_user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(FamilyDbError::NotInFamily)?;
+        if caller_user_id == target_user_id {
+            return Err(FamilyDbError::RemoveSelf);
+        }
+        let target = sqlx::query_as::<_, FamilyMembershipRow>(
+            r#"
+            SELECT family_id, role
+            FROM family_members
+            WHERE family_id = $1 AND user_id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(caller.family_id)
+        .bind(target_user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(FamilyDbError::MemberNotFound)?;
+        if target.role == FAMILY_ROLE_OWNER {
+            return Err(FamilyDbError::PermissionDenied(
+                "the family owner cannot be removed",
+            ));
+        }
+        if caller.role == FAMILY_ROLE_CHILD {
+            return Err(FamilyDbError::PermissionDenied(
+                "only the owner or an adult can remove members",
+            ));
+        }
+        sqlx::query("DELETE FROM family_members WHERE family_id = $1 AND user_id = $2")
+            .bind(caller.family_id)
+            .bind(target_user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn update_family_member(
+        &self,
+        update: &FamilyMemberUpdate<'_>,
+    ) -> Result<FamilyMemberRow, FamilyDbError> {
+        let mut tx = self.pool.begin().await?;
+        let caller = sqlx::query_as::<_, FamilyMembershipRow>(
+            "SELECT family_id, role FROM family_members WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(update.caller_user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(FamilyDbError::NotInFamily)?;
+        let target = sqlx::query_as::<_, FamilyMembershipRow>(
+            r#"
+            SELECT family_id, role
+            FROM family_members
+            WHERE family_id = $1 AND user_id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(caller.family_id)
+        .bind(update.target_user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(FamilyDbError::MemberNotFound)?;
+
+        let is_self = update.caller_user_id == update.target_user_id;
+        if update.update_profile && !is_self && caller.role != FAMILY_ROLE_OWNER {
+            return Err(FamilyDbError::PermissionDenied(
+                "only the owner can update another member's profile",
+            ));
+        }
+        if update.update_sharing && !is_self && caller.role != FAMILY_ROLE_OWNER {
+            return Err(FamilyDbError::PermissionDenied(
+                "only the owner can update another member's locker sharing",
+            ));
+        }
+        if update.update_role {
+            if caller.role != FAMILY_ROLE_OWNER {
+                return Err(FamilyDbError::PermissionDenied(
+                    "only the owner can change member roles",
+                ));
+            }
+            let new_role = update.role.ok_or(FamilyDbError::InvalidRole)?;
+            match new_role {
+                FAMILY_ROLE_OWNER => {
+                    if is_self || target.role != FAMILY_ROLE_ADULT {
+                        return Err(FamilyDbError::PermissionDenied(
+                            "ownership can only be transferred to another adult member",
+                        ));
+                    }
+                    sqlx::query(
+                        "UPDATE families SET owner_user_id = $2, updated_at = NOW() WHERE id = $1",
+                    )
+                    .bind(caller.family_id)
+                    .bind(update.target_user_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE family_members SET role = $3 WHERE family_id = $1 AND user_id = $2",
+                    )
+                    .bind(caller.family_id)
+                    .bind(update.target_user_id)
+                    .bind(FAMILY_ROLE_OWNER)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE family_members SET role = $3 WHERE family_id = $1 AND user_id = $2",
+                    )
+                    .bind(caller.family_id)
+                    .bind(update.caller_user_id)
+                    .bind(FAMILY_ROLE_ADULT)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                FAMILY_ROLE_ADULT | FAMILY_ROLE_CHILD => {
+                    if target.role == FAMILY_ROLE_OWNER {
+                        return Err(FamilyDbError::PermissionDenied(
+                            "transfer ownership before changing the owner's role",
+                        ));
+                    }
+                    sqlx::query(
+                        "UPDATE family_members SET role = $3 WHERE family_id = $1 AND user_id = $2",
+                    )
+                    .bind(caller.family_id)
+                    .bind(update.target_user_id)
+                    .bind(new_role)
+                    .execute(&mut *tx)
+                    .await?;
+                    if new_role != FAMILY_ROLE_CHILD {
+                        // Controls only apply to children; a promoted member
+                        // must not keep (or later regain) stale restrictions.
+                        sqlx::query(
+                            "DELETE FROM family_parental_controls WHERE family_id = $1 AND user_id = $2",
+                        )
+                        .bind(caller.family_id)
+                        .bind(update.target_user_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+                _ => return Err(FamilyDbError::InvalidRole),
+            }
+        }
+        if update.update_profile {
+            sqlx::query(
+                r#"
+                UPDATE family_members
+                SET profile_name = $3, avatar_url = $4
+                WHERE family_id = $1 AND user_id = $2
+                "#,
+            )
+            .bind(caller.family_id)
+            .bind(update.target_user_id)
+            .bind(update.profile_name)
+            .bind(update.avatar_url)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if update.update_sharing {
+            sqlx::query(
+                "UPDATE family_members SET share_locker = $3 WHERE family_id = $1 AND user_id = $2",
+            )
+            .bind(caller.family_id)
+            .bind(update.target_user_id)
+            .bind(update.share_locker)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let row = sqlx::query_as::<_, FamilyMemberRow>(
+            r#"
+            SELECT fm.family_id, fm.user_id, fm.role, fm.profile_name, fm.avatar_url,
+                   fm.share_locker, fm.joined_at, u.display_name,
+                   u.avatar_url AS account_avatar_url
+            FROM family_members fm
+            JOIN users u ON u.id = fm.user_id
+            WHERE fm.family_id = $1 AND fm.user_id = $2
+            "#,
+        )
+        .bind(caller.family_id)
+        .bind(update.target_user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn set_parental_controls(
+        &self,
+        caller_user_id: Uuid,
+        target_user_id: Uuid,
+        allow_explicit: bool,
+        max_track_duration_ms: i64,
+        allowed_start_minute_utc: i32,
+        allowed_end_minute_utc: i32,
+    ) -> Result<ParentalControlsRow, FamilyDbError> {
+        let mut tx = self.pool.begin().await?;
+        let caller = sqlx::query_as::<_, FamilyMembershipRow>(
+            "SELECT family_id, role FROM family_members WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(caller_user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(FamilyDbError::NotInFamily)?;
+        if caller.role != FAMILY_ROLE_OWNER && caller.role != FAMILY_ROLE_ADULT {
+            return Err(FamilyDbError::PermissionDenied(
+                "only the owner or an adult can set parental controls",
+            ));
+        }
+        let target = sqlx::query_as::<_, FamilyMembershipRow>(
+            r#"
+            SELECT family_id, role
+            FROM family_members
+            WHERE family_id = $1 AND user_id = $2
+            "#,
+        )
+        .bind(caller.family_id)
+        .bind(target_user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(FamilyDbError::MemberNotFound)?;
+        if target.role != FAMILY_ROLE_CHILD {
+            return Err(FamilyDbError::PermissionDenied(
+                "parental controls can only be set for child members",
+            ));
+        }
+        let row = sqlx::query_as::<_, ParentalControlsRow>(
+            r#"
+            INSERT INTO family_parental_controls (
+                family_id, user_id, allow_explicit, max_track_duration_ms,
+                allowed_start_minute_utc, allowed_end_minute_utc
+            )
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (family_id, user_id) DO UPDATE
+            SET allow_explicit = EXCLUDED.allow_explicit,
+                max_track_duration_ms = EXCLUDED.max_track_duration_ms,
+                allowed_start_minute_utc = EXCLUDED.allowed_start_minute_utc,
+                allowed_end_minute_utc = EXCLUDED.allowed_end_minute_utc,
+                updated_at = NOW()
+            RETURNING family_id, user_id, allow_explicit, max_track_duration_ms,
+                      allowed_start_minute_utc, allowed_end_minute_utc, updated_at
+            "#,
+        )
+        .bind(caller.family_id)
+        .bind(target_user_id)
+        .bind(allow_explicit)
+        .bind(max_track_duration_ms)
+        .bind(allowed_start_minute_utc)
+        .bind(allowed_end_minute_utc)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn get_parental_controls(
+        &self,
+        family_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<ParentalControlsRow>, FamilyDbError> {
+        let row = sqlx::query_as::<_, ParentalControlsRow>(
+            r#"
+            SELECT family_id, user_id, allow_explicit, max_track_duration_ms,
+                   allowed_start_minute_utc, allowed_end_minute_utc, updated_at
+            FROM family_parental_controls
+            WHERE family_id = $1 AND user_id = $2
+            "#,
+        )
+        .bind(family_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn get_family_member_row(
+        &self,
+        family_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<FamilyMemberRow>, FamilyDbError> {
+        let row = sqlx::query_as::<_, FamilyMemberRow>(
+            r#"
+            SELECT fm.family_id, fm.user_id, fm.role, fm.profile_name, fm.avatar_url,
+                   fm.share_locker, fm.joined_at, u.display_name,
+                   u.avatar_url AS account_avatar_url
+            FROM family_members fm
+            JOIN users u ON u.id = fm.user_id
+            WHERE fm.family_id = $1 AND fm.user_id = $2
+            "#,
+        )
+        .bind(family_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn list_family_locker_tracks(
+        &self,
+        family_id: Uuid,
+        exclude_explicit: bool,
+        limit: i64,
+        cursor: Option<(DateTime<Utc>, Uuid)>,
+    ) -> Result<Vec<FamilyTrackRow>, FamilyDbError> {
+        let (cursor_at, cursor_id) = match cursor {
+            Some((created_at, id)) => (Some(created_at), Some(id)),
+            None => (None, None),
+        };
+        let rows = sqlx::query_as::<_, FamilyTrackRow>(
+            r#"
+            SELECT t.id, t.user_id AS owner_user_id, t.blob_hash, b.object_key,
+                   t.filename, t.title, t.artist, t.album, t.content_type,
+                   t.size_bytes, t.sha256, t.track_number, t.explicit, t.created_at,
+                   m.profile_name AS owner_profile_name, u.display_name AS owner_display_name
+            FROM locker_tracks t
+            JOIN locker_blobs b ON b.hash = t.blob_hash
+            JOIN family_members m
+              ON m.user_id = t.user_id AND m.family_id = $1 AND m.share_locker = TRUE
+            JOIN users u ON u.id = t.user_id
+            WHERE ($2::BOOL = FALSE OR NOT t.explicit)
+              AND ($3::TIMESTAMPTZ IS NULL OR (t.created_at, t.id) < ($3, $4))
+            ORDER BY t.created_at DESC, t.id DESC
+            LIMIT $5
+            "#,
+        )
+        .bind(family_id)
+        .bind(exclude_explicit)
+        .bind(cursor_at)
+        .bind(cursor_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_family_track_access(
+        &self,
+        caller_user_id: Uuid,
+        track_id: Uuid,
+    ) -> Result<Option<FamilyTrackAccessRow>, FamilyDbError> {
+        let row = sqlx::query_as::<_, FamilyTrackAccessRow>(
+            r#"
+            SELECT t.id, t.user_id AS owner_user_id, t.explicit,
+                   cm.role AS caller_role, cm.family_id AS caller_family_id,
+                   om.share_locker AS owner_share_locker
+            FROM locker_tracks t
+            JOIN family_members cm ON cm.user_id = $1
+            JOIN family_members om ON om.user_id = t.user_id AND om.family_id = cm.family_id
+            WHERE t.id = $2
+            "#,
+        )
+        .bind(caller_user_id)
+        .bind(track_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
     }
 
     pub async fn mark_scrobble_failed(&self, id: Uuid, last_error: &str) -> Result<(), DbError> {

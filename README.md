@@ -1,6 +1,6 @@
 # Kopuzer
 
-Central Protobuf + gRPC hub for [Kopuz](https://github.com/Kopuz-org/kopuz): end-to-end encrypted cross-device sync, anywhere remote control (phone <-> desktop), Listen-Together Jam rooms, a personal music locker, a shared catalog metadata cache, opt-in social features, and an opt-in Last.fm / ListenBrainz scrobble relay.
+Central Protobuf + gRPC hub for [Kopuz](https://github.com/Kopuz-org/kopuz): end-to-end encrypted cross-device sync, anywhere remote control (phone <-> desktop), Listen-Together Jam rooms, a personal music locker, family household accounts, a shared catalog metadata cache, opt-in social features, and an opt-in Last.fm / ListenBrainz scrobble relay.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural specification (wire contracts, auth & OAuth email-linking invariants, Redis rate limiter, E2EE sync model, Jam clock sync, schema, and telemetry).
 
@@ -28,6 +28,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural spec
 - **Friends, Privacy & Sharing (`SocialService`):** Opt-in profile discovery and friend requests, friend-only now-playing presence with a configurable TTL, end-to-end encrypted playlist shares behind public `/s/playlists/{token}` handoff links, and public Jam room listing. Every privacy setting defaults to off.
 - **Self-Host Music Library (`LibraryService`):** Point `SELF_HOST_MUSIC_DIR` at a music folder on a NAS or home server and Kopuzer scans it (recursively, skipping hidden files and symlinks), reads tags via `lofty`, and streams tracks with byte-range support to every authenticated device. Optional startup and periodic rescans keep the index fresh; auth and sync stay shared with the rest of the instance.
 - **Opt-in Scrobble Relay (`ScrobbleService`):** Per-user opt-in queue that forwards plaintext listens to Last.fm and ListenBrainz from the hub with deduplication, masked credential storage, exponential retry backoff, and owner-only queue inspection and retry.
+- **Family & Household Accounts (`FamilyService`):** Shared household libraries on top of the locker or self-host mode, with separate member accounts and isolated E2EE favorites/history, family profile overrides, owner/adult/child roles, single-use invites with configurable member limits and TTL, opt-in locker sharing, and parental controls for explicit tracks and allowed UTC hours.
 - **Observability (Default OFF):** OpenTelemetry OTLP trace exporter (`OTEL_ENABLED=false` by default) and Prometheus `/metrics` endpoint ready for Grafana, Tempo, and Prometheus.
 
 ## Quick Start (Docker Compose)

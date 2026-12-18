@@ -1,9 +1,11 @@
 //! Tonic gRPC service implementations for Auth, E2EE Sync, Remote Control, Jam,
 //! Music Locker, shared metadata caching, opt-in listening stats, Social, the
-//! self-host library, device pairing, encrypted backups, and the scrobble relay.
+//! self-host library, device pairing, encrypted backups, family accounts, and
+//! the scrobble relay.
 
 pub mod auth;
 pub mod backup;
+pub mod family;
 pub mod jam;
 pub mod library;
 pub mod locker;
@@ -25,6 +27,7 @@ use crate::auth::passkey::PasskeyService;
 use crate::auth::{AuthenticatedUser, verify_access_token};
 use crate::config::Config;
 use crate::db::Database;
+use crate::family::FamilyService;
 use crate::locker::Locker;
 use crate::redis_store::{RateLimitStatus, RedisStore};
 use crate::self_host::SelfHostLibrary;
@@ -38,6 +41,7 @@ pub struct AppState {
     pub oauth: OAuthVerifier,
     pub passkeys: PasskeyService,
     pub locker: Locker,
+    pub family: FamilyService,
     pub metrics: Arc<Metrics>,
     pub library: Arc<SelfHostLibrary>,
 }
@@ -150,9 +154,9 @@ pub(crate) mod test_support {
     use crate::auth::oauth::OAuthVerifier;
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
-        BackupConfig, Config, JwtConfig, LockerConfig, MetadataConfig, OAuthConfig, PairingConfig,
-        PasskeyConfig, RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, StatsConfig,
-        TelemetryConfig,
+        BackupConfig, Config, FamilyConfig, JwtConfig, LockerConfig, MetadataConfig, OAuthConfig,
+        PairingConfig, PasskeyConfig, RateLimitConfig, ScrobbleConfig, SelfHostConfig,
+        SocialConfig, StatsConfig, TelemetryConfig,
     };
     use crate::db::Database;
     use crate::locker::Locker;
@@ -189,6 +193,7 @@ pub(crate) mod test_support {
             oauth: OAuthConfig::default(),
             passkey: passkey.clone(),
             locker: LockerConfig::for_test(),
+            family: FamilyConfig::default(),
             stats: StatsConfig {
                 recap_share_ttl_secs: 3600,
             },
@@ -232,6 +237,8 @@ pub(crate) mod test_support {
         let metrics = Arc::new(Metrics::new().expect("test metrics"));
         let locker = Locker::new(db.clone(), &config.locker, Arc::clone(&metrics))
             .expect("test locker service");
+        let family =
+            crate::family::FamilyService::new(db.clone(), locker.clone(), config.family.clone());
         AppState {
             config: Arc::clone(&config),
             db,
@@ -240,6 +247,7 @@ pub(crate) mod test_support {
             oauth: OAuthVerifier::new(OAuthConfig::default()).expect("test OAuth verifier"),
             passkeys: PasskeyService::new(&passkey).expect("test passkey service"),
             locker,
+            family,
             metrics,
             library,
         }

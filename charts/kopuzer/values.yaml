@@ -103,6 +103,9 @@ config:
       bucket: ""
       region: us-east-1
       pathStyle: true
+  family:
+    maxMembers: 12
+    inviteTtlSecs: 86400
   telemetry:
     # OpenTelemetry is OFF by default; enable to export OTLP traces/metrics to Grafana/Tempo/Prometheus.
     otelEnabled: false
