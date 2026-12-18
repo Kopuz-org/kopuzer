@@ -836,7 +836,8 @@ mod tests {
     use crate::auth::oauth::OAuthVerifier;
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
-        Config, JwtConfig, OAuthConfig, PasskeyConfig, RateLimitConfig, TelemetryConfig,
+        Config, JwtConfig, OAuthConfig, PasskeyConfig, RateLimitConfig, ScrobbleConfig,
+        TelemetryConfig,
     };
     use crate::db::tests::{test_db, test_user};
     use crate::redis_store::RedisStore;
@@ -882,6 +883,7 @@ mod tests {
             },
             web_player_enabled: true,
             web_player_allowed_origins: vec!["*".into()],
+            scrobble: ScrobbleConfig::default(),
         };
         Some(AppState {
             config: Arc::new(config),
