@@ -59,6 +59,8 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `SyncService` | `PushOps`, `PullOps`, `PutSnapshot`, `GetSnapshot`, `WatchOps` | Server stream (`WatchOps`) | Bearer JWT |
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
 | `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
+| `PairingService` | `CreatePairingSession`, `GetPairingSession`, `CompletePairing` | Unary | Bearer JWT (session owner) |
+| `PairingService` | `SubmitNewDevice`, `FetchPairingResult` | Unary | Pairing bearer token or short code |
 
 ## 4. Authentication & Security Architecture
 
@@ -119,6 +121,18 @@ Applied to `RegisterWithPassword`, `LoginWithPassword`, `CompleteOauth`, `BeginP
 - **Rejection:** While `attempts >= 3`, requests are immediately rejected with gRPC status `RESOURCE_EXHAUSTED` and a `retry-after` metadata header containing remaining seconds.
 - **Reset on success:** Any successful login immediately runs `DEL kopuzer:auth:login_fail:{ip}`, clearing the counter for that IP.
 - **Fail-closed:** If Redis is unreachable during a rate-limit check, authentication fails closed with `UNAVAILABLE`.
+
+### 4.6 QR / Short-Code Device Pairing (`PairingService`)
+
+Getting the account key onto a new phone no longer requires copying the long recovery code. A signed-in desktop creates a short-lived pairing session and the new device picks up the encrypted key through the hub:
+
+1. The authenticated desktop calls `CreatePairingSession`. The hub returns `session_id`, an unguessable `pairing_token` (32 random bytes, base64url), an 8-character `pairing_code` from the unambiguous alphabet `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`, and a `qr_payload` of the form `kopuz://pair?session=<session_id>&token=<pairing_token>`. TTL comes from `PAIRING_TTL_SECS` (default `120s`, minimum `30s`). Per-user creation is rate-limited to 30 sessions per 60 seconds.
+2. The unauthenticated new device calls `SubmitNewDevice` with either the token or the short code plus `device_name`, `device_platform`, and its `public_key` bytes. Validation caps field sizes and requires a non-empty public key. Retrying with the same data is idempotent; a different key cannot overwrite an already submitted session. Valid sessions move from `waiting_for_device` to `device_ready`.
+3. The desktop polls `GetPairingSession` (owner only) to observe status, expiry, and the new device's public key, name, and platform.
+4. The desktop encrypts the account key for the new device's public key and calls `CompletePairing` with `ciphertext`, `nonce`, and `key_version`. The hub checks session ownership and `device_ready` status, caps ciphertext at 64 KiB and nonce at 64 bytes, and stores only the opaque sealed bytes. Sessions move to `completed` and cannot be overwritten.
+5. The new device calls `FetchPairingResult` with its bearer token. Polling before completion returns the current status without consuming anything; a `completed` result returns `ciphertext`, `nonce`, `key_version`, `user_id`, and `session_id` once and atomically deletes the session and its token/code lookup keys so the bearer token cannot be replayed.
+
+**Security notes:** The hub never sees the plaintext account key or device private key, only the routing metadata and ciphertext sealed for the new device's public key. Owner RPCs enforce that the JWT `sub` matches the session `user_id`; other users receive `NOT_FOUND`. Non-owner responses omit the new device public key. Session state transitions and single-use result consumption run as Redis Lua scripts so concurrent replicas cannot race. The pairing code is case-insensitive on input but only normalized uppercase alphabet characters are accepted. Expired sessions are reported as `expired` at read time.
 
 ## 5. E2EE Cross-Device State Sync (`SyncService`)
 
@@ -202,6 +216,10 @@ Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `
 | `kopuzer:passkey:auth:{id}` | JSON String | `300s` | WebAuthn authentication ceremony state |
 | `kopuzer:online:{user_id}:{device_id}` | JSON String | `90s` | Online device presence + E2EE playback summary |
 | `kopuzer:online_set:{user_id}` | Set | `120s` | Active device ID index per user |
+| `kopuzer:pairing:session:{session_id}` | JSON String | `PAIRING_TTL_SECS` | Pairing session status, owner/device routing metadata, sealed key ciphertext |
+| `kopuzer:pairing:token:{token}` | String | `PAIRING_TTL_SECS` | Pairing bearer token to `session_id` lookup |
+| `kopuzer:pairing:code:{code}` | String | `PAIRING_TTL_SECS` | Short pairing code to `session_id` lookup |
+| `kopuzer:pairing:create:{user_id}` | Counter (Lua) | `60s` | Per-user pairing session creation rate limit |
 | `kopuzer:sync:{user_id}` | Pub/Sub | n/a | Live E2EE sync op notifications |
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
@@ -217,6 +235,8 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_auth_failures_total`
   - `kopuzer_rate_limit_blocks_total`
   - `kopuzer_sync_ops_pushed_total`
+  - `kopuzer_pairing_sessions_created_total`
+  - `kopuzer_pairing_sessions_completed_total`
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 

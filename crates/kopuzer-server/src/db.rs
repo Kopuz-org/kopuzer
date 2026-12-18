@@ -869,6 +869,22 @@ pub fn normalize_email(raw: &str) -> String {
 }
 
 #[cfg(test)]
+impl Database {
+    /// A pool that never opens a connection until a query runs, for tests
+    /// that only exercise Redis-backed services.
+    pub(crate) fn test_lazy() -> Self {
+        let options: sqlx::postgres::PgConnectOptions =
+            "postgres://kopuzer:kopuzer@127.0.0.1:5432/kopuzer"
+                .parse()
+                .expect("valid dummy database URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options);
+        Self { pool }
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
