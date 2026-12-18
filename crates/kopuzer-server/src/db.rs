@@ -30,6 +30,8 @@ pub enum DbError {
     SnapshotThroughExceeded,
     #[error("snapshot does not cover namespace {0}")]
     SnapshotNamespaceNotCovered(String),
+    #[error("cursor {since} is behind ops pruned through {pruned_through}")]
+    CursorPruned { since: i64, pruned_through: i64 },
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 }
@@ -210,6 +212,16 @@ pub struct OAuthUserInfo {
 pub struct Database {
     pool: PgPool,
 }
+
+/// The highest `server_seq` a cursor can stand on for one user: the newest
+/// op still in the log, or the newest pruned one if pruning emptied it, so
+/// `latest_server_seq` never moves backwards when ops are deleted.
+const HIGHEST_SEQ_SQL: &str = r#"
+    SELECT GREATEST(
+        COALESCE((SELECT MAX(server_seq) FROM sync_ops WHERE user_id = $1), 0),
+        COALESCE((SELECT MAX(pruned_through) FROM sync_prune_marks WHERE user_id = $1), 0)
+    )::bigint
+"#;
 
 impl Database {
     pub async fn connect(database_url: &str) -> Result<Self> {
@@ -709,13 +721,12 @@ impl Database {
             }
         }
 
-        let highest: Option<i64> =
-            sqlx::query_scalar("SELECT MAX(server_seq) FROM sync_ops WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let highest: i64 = sqlx::query_scalar(HIGHEST_SEQ_SQL)
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
-        Ok((inserted, deduplicated, highest.unwrap_or(0)))
+        Ok((inserted, deduplicated, highest))
     }
 
     pub async fn pull_sync_ops(
@@ -733,7 +744,26 @@ impl Database {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let mut rows = if let Some(ns) = namespace.filter(|s| !s.is_empty()) {
+        let ns_filter = namespace.filter(|s| !s.is_empty());
+        let pruned_through: Option<i64> = sqlx::query_scalar(
+            r#"
+            SELECT MAX(pruned_through)
+            FROM sync_prune_marks
+            WHERE user_id = $1 AND ($2::text IS NULL OR namespace = $2)
+            "#,
+        )
+        .bind(user_id)
+        .bind(ns_filter)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Some(pruned_through) = pruned_through.filter(|&p| since_server_seq < p) {
+            tx.rollback().await?;
+            return Err(DbError::CursorPruned {
+                since: since_server_seq,
+                pruned_through,
+            });
+        }
+        let mut rows = if let Some(ns) = ns_filter {
             sqlx::query_as::<_, SyncOpRow>(
                 r#"
                 SELECT server_seq, user_id, device_id, client_seq, hlc_ms, namespace, ciphertext, nonce, key_version, received_at
@@ -770,14 +800,13 @@ impl Database {
         if has_more {
             rows.pop();
         }
-        let latest: Option<i64> =
-            sqlx::query_scalar("SELECT MAX(server_seq) FROM sync_ops WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let latest: i64 = sqlx::query_scalar(HIGHEST_SEQ_SQL)
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
 
-        Ok((rows, latest.unwrap_or(0), has_more))
+        Ok((rows, latest, has_more))
     }
 
     pub async fn put_snapshot(
@@ -962,12 +991,20 @@ impl Database {
             namespaces.to_vec()
         };
 
+        // Record, per namespace, the highest seq actually deleted: a cursor
+        // below it would silently skip those ops, so pulls reject it.
         let (deleted_count, deleted_bytes): (i64, i64) = sqlx::query_as(
             r#"
             WITH deleted AS (
                 DELETE FROM sync_ops
                 WHERE user_id = $1 AND server_seq <= $2 AND namespace = ANY($3)
-                RETURNING octet_length(ciphertext) AS ciphertext_bytes
+                RETURNING namespace, server_seq, octet_length(ciphertext) AS ciphertext_bytes
+            ),
+            marks AS (
+                INSERT INTO sync_prune_marks (user_id, namespace, pruned_through)
+                SELECT $1, namespace, MAX(server_seq) FROM deleted GROUP BY namespace
+                ON CONFLICT (user_id, namespace) DO UPDATE
+                SET pruned_through = GREATEST(sync_prune_marks.pruned_through, EXCLUDED.pruned_through)
             )
             SELECT COUNT(*)::bigint, COALESCE(SUM(ciphertext_bytes), 0)::bigint
             FROM deleted
@@ -979,19 +1016,22 @@ impl Database {
         .fetch_one(&mut *tx)
         .await?;
 
-        let (remaining_count, highest): (i64, Option<i64>) = sqlx::query_as(
-            "SELECT COUNT(*)::bigint, MAX(server_seq) FROM sync_ops WHERE user_id = $1",
-        )
-        .bind(user_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let remaining_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM sync_ops WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let highest: i64 = sqlx::query_scalar(HIGHEST_SEQ_SQL)
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
 
         Ok(PruneSyncOpsResult {
             deleted_count: deleted_count.max(0) as u64,
             deleted_bytes: deleted_bytes.max(0) as u64,
             remaining_count: remaining_count.max(0) as u64,
-            highest_server_seq: highest.unwrap_or(0).max(0) as u64,
+            highest_server_seq: highest.max(0) as u64,
         })
     }
 
@@ -1473,11 +1513,19 @@ pub(crate) mod tests {
         assert_eq!(rest.remaining_count, 4);
         assert_eq!(rest.highest_server_seq, seq(8) as u64);
 
-        let (remaining, _, _) = db.pull_sync_ops(user, 0, None, 100).await.unwrap();
-        let kept: Vec<(i64, String)> = remaining
-            .into_iter()
-            .map(|row| (row.client_seq, row.namespace))
-            .collect();
+        // Pulling from 0 is now rejected (ops below the marks are gone), so
+        // read what survived straight from the table.
+        let kept: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT client_seq, namespace FROM sync_ops WHERE user_id = $1 ORDER BY server_seq",
+        )
+        .bind(user)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            db.pull_sync_ops(user, 0, None, 100).await,
+            Err(DbError::CursorPruned { .. })
+        ));
         assert_eq!(
             kept,
             vec![
@@ -1529,7 +1577,65 @@ pub(crate) mod tests {
         assert_eq!(all.deleted_count, 1);
         assert_eq!(all.deleted_bytes, 30);
         assert_eq!(all.remaining_count, 0);
-        assert_eq!(all.highest_server_seq, 0);
+        // The log is empty, but the cursor high-water mark must not regress.
+        assert_eq!(all.highest_server_seq, seq(3) as u64);
+        let (rows, latest, has_more) = db.pull_sync_ops(user, seq(3), None, 10).await.unwrap();
+        assert!(rows.is_empty() && !has_more);
+        assert_eq!(latest, seq(3));
+    }
+
+    #[tokio::test]
+    async fn pulls_behind_a_pruned_range_are_rejected() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let batch = vec![
+            op_with("favorites", 1, 10),
+            op_with("listens", 2, 10),
+            op_with("favorites", 3, 10),
+            op_with("listens", 4, 10),
+        ];
+        let (rows, _, _) = db.push_sync_ops(user, "phone", &batch).await.unwrap();
+        let seq = |client_seq: i64| {
+            rows.iter()
+                .find(|row| row.client_seq == client_seq)
+                .unwrap()
+                .server_seq
+        };
+        db.put_snapshot(&snapshot_covering(
+            user,
+            "phone",
+            "compact",
+            &[1],
+            seq(4),
+            &["favorites"],
+        ))
+        .await
+        .unwrap();
+        db.prune_sync_ops(user, "compact", &[], 0).await.unwrap();
+
+        // The highest pruned favorites op is seq(3): any cursor below it
+        // would miss ops, whether it pulls everything or only favorites.
+        for ns in [None, Some("favorites")] {
+            let err = db.pull_sync_ops(user, seq(2), ns, 10).await.unwrap_err();
+            assert!(matches!(
+                err,
+                DbError::CursorPruned { since, pruned_through }
+                    if since == seq(2) && pruned_through == seq(3)
+            ));
+        }
+        // listens was not pruned, so a listens-only pull from 0 is fine.
+        let (listens, _, _) = db
+            .pull_sync_ops(user, 0, Some("listens"), 10)
+            .await
+            .unwrap();
+        assert_eq!(listens.len(), 2);
+        // A cursor at the mark resumes normally.
+        let (rest, latest, _) = db.pull_sync_ops(user, seq(3), None, 10).await.unwrap();
+        assert_eq!(
+            rest.iter().map(|r| r.client_seq).collect::<Vec<_>>(),
+            vec![4]
+        );
+        assert_eq!(latest, seq(4));
     }
 
     #[tokio::test]

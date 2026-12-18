@@ -205,7 +205,7 @@ impl SyncService for SyncGrpc {
             .db
             .pull_sync_ops(auth.user_id, req.since_server_seq as i64, ns, limit)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(pull_ops_error)?;
 
         Ok(Response::new(PullOpsResponse {
             ops: rows.into_iter().map(op_to_proto).collect(),
@@ -425,6 +425,30 @@ fn put_snapshot_error(error: DbError) -> Status {
     }
 }
 
+/// A cursor behind pruned ops maps to OUT_OF_RANGE so a client can tell it
+/// apart from a transient failure: it must reload the snapshots and resume
+/// from their `through_server_seq` instead of retrying the same cursor.
+fn pull_ops_error(error: DbError) -> Status {
+    match error {
+        DbError::CursorPruned {
+            since,
+            pruned_through,
+        } => {
+            let mut status = Status::out_of_range(format!(
+                "since_server_seq {since} is behind ops pruned through {pruned_through}; \
+                 load the snapshots and pull from their through_server_seq"
+            ));
+            if let Ok(value) = pruned_through.to_string().parse() {
+                status
+                    .metadata_mut()
+                    .insert("kopuzer-pruned-through", value);
+            }
+            status
+        }
+        other => Status::internal(other.to_string()),
+    }
+}
+
 fn prune_ops_error(error: DbError) -> Status {
     match error {
         DbError::SnapshotNotFound => Status::failed_precondition("snapshot not found"),
@@ -465,7 +489,7 @@ async fn follow_log(
                 match db.pull_sync_ops(user_id, cursor, None, WATCH_PAGE).await {
                     Ok(page) => page,
                     Err(error) => {
-                        let _ = tx.send(Err(Status::internal(error.to_string()))).await;
+                        let _ = tx.send(Err(pull_ops_error(error))).await;
                         return;
                     }
                 };
@@ -627,6 +651,23 @@ mod validation_tests {
             .map(|i| format!("ns-{i}"))
             .collect();
         assert!(check_namespaces(&over_limit).is_err());
+    }
+
+    #[test]
+    fn pruned_cursors_map_to_out_of_range() {
+        let status = pull_ops_error(DbError::CursorPruned {
+            since: 3,
+            pruned_through: 9,
+        });
+        assert_eq!(status.code(), tonic::Code::OutOfRange);
+        assert_eq!(
+            status.metadata().get("kopuzer-pruned-through").unwrap(),
+            "9"
+        );
+        assert_eq!(
+            pull_ops_error(DbError::NotFound).code(),
+            tonic::Code::Internal
+        );
     }
 
     #[test]
