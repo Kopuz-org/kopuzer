@@ -17,6 +17,13 @@ service SyncService {
   // cross-device queue handoff checkpoint).
   rpc PutSnapshot(PutSnapshotRequest) returns (SnapshotMeta);
   rpc GetSnapshot(GetSnapshotRequest) returns (SnapshotResponse);
+
+  // Drop ops already folded into a snapshot. The snapshot's declared
+  // namespaces bound what can be pruned.
+  rpc PruneOps(PruneOpsRequest) returns (PruneOpsResponse);
+
+  // Retention metrics for the authenticated user's sync log.
+  rpc GetSyncStats(GetSyncStatsRequest) returns (GetSyncStatsResponse);
 }
 
 message IncomingOp {
@@ -82,6 +89,9 @@ message PutSnapshotRequest {
   // if it matches the existing snapshot's `updated_at_unix_ms`; otherwise the
   // server returns ABORTED. Absent means unconditional overwrite.
   optional uint64 expected_updated_at_unix_ms = 7;
+  // Namespaces covered by this snapshot. Empty is allowed for snapshots that
+  // only serve as checkpoints; such a snapshot cannot be used to prune ops.
+  repeated string namespaces = 8;
 }
 
 message SnapshotMeta {
@@ -90,6 +100,7 @@ message SnapshotMeta {
   uint64 through_server_seq = 3;
   uint32 key_version = 4;
   int64 updated_at_unix_ms = 5;
+  repeated string namespaces = 6;
 }
 
 message GetSnapshotRequest {
@@ -101,4 +112,34 @@ message SnapshotResponse {
   SnapshotMeta meta = 2;
   bytes ciphertext = 3;
   bytes nonce = 4;
+}
+
+message PruneOpsRequest {
+  string snapshot_kind = 1;
+  repeated string namespaces = 2;
+  uint64 through_server_seq = 3;
+}
+
+message PruneOpsResponse {
+  uint64 deleted_count = 1;
+  uint64 deleted_bytes = 2;
+  uint64 remaining_count = 3;
+  uint64 highest_server_seq = 4;
+}
+
+message GetSyncStatsRequest {}
+
+message GetSyncStatsResponse {
+  uint64 op_count = 1;
+  uint64 total_ciphertext_bytes = 2;
+  uint64 oldest_server_seq = 3;
+  uint64 newest_server_seq = 4;
+  uint64 snapshot_count = 5;
+  repeated NamespaceStats namespaces = 6;
+}
+
+message NamespaceStats {
+  string namespace = 1;
+  uint64 op_count = 2;
+  uint64 ciphertext_bytes = 3;
 }

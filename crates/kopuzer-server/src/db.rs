@@ -20,6 +20,16 @@ pub enum DbError {
     NotFound,
     #[error("snapshot was modified since the expected version")]
     SnapshotConflict,
+    #[error("snapshot not found")]
+    SnapshotNotFound,
+    #[error("snapshot through_server_seq must be greater than zero")]
+    SnapshotInvalidThrough,
+    #[error("snapshot does not declare any namespaces")]
+    SnapshotNoNamespaces,
+    #[error("requested through_server_seq exceeds the snapshot's through_server_seq")]
+    SnapshotThroughExceeded,
+    #[error("snapshot does not cover namespace {0}")]
+    SnapshotNamespaceNotCovered(String),
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 }
@@ -110,6 +120,7 @@ pub struct NewSyncSnapshot<'a> {
     pub ciphertext: &'a [u8],
     pub nonce: &'a [u8],
     pub key_version: i32,
+    pub namespaces: Vec<String>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -122,6 +133,32 @@ pub struct SyncSnapshotRow {
     pub nonce: Vec<u8>,
     pub key_version: i32,
     pub updated_at: DateTime<Utc>,
+    pub namespaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneSyncOpsResult {
+    pub deleted_count: u64,
+    pub deleted_bytes: u64,
+    pub remaining_count: u64,
+    pub highest_server_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceSyncStats {
+    pub namespace: String,
+    pub op_count: u64,
+    pub ciphertext_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncStats {
+    pub op_count: u64,
+    pub total_ciphertext_bytes: u64,
+    pub oldest_server_seq: u64,
+    pub newest_server_seq: u64,
+    pub snapshot_count: u64,
+    pub namespaces: Vec<NamespaceSyncStats>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -763,16 +800,17 @@ impl Database {
         let Some(expected_updated_at_unix_ms) = expected_updated_at_unix_ms else {
             let row = sqlx::query_as::<_, SyncSnapshotRow>(
                 r#"
-                INSERT INTO sync_snapshots (user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+                INSERT INTO sync_snapshots (user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, namespaces, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
                 ON CONFLICT (user_id, kind) DO UPDATE
                 SET device_id = EXCLUDED.device_id,
                     through_server_seq = EXCLUDED.through_server_seq,
                     ciphertext = EXCLUDED.ciphertext,
                     nonce = EXCLUDED.nonce,
                     key_version = EXCLUDED.key_version,
+                    namespaces = EXCLUDED.namespaces,
                     updated_at = GREATEST(NOW(), sync_snapshots.updated_at + INTERVAL '1 millisecond')
-                RETURNING user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at
+                RETURNING user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at, namespaces
                 "#,
             )
             .bind(snap.user_id)
@@ -782,6 +820,7 @@ impl Database {
             .bind(snap.ciphertext)
             .bind(snap.nonce)
             .bind(snap.key_version)
+            .bind(&snap.namespaces)
             .fetch_one(&self.pool)
             .await?;
             return Ok(row);
@@ -820,9 +859,10 @@ impl Database {
                 ciphertext = $5,
                 nonce = $6,
                 key_version = $7,
+                namespaces = $8,
                 updated_at = GREATEST(NOW(), updated_at + INTERVAL '1 millisecond')
             WHERE user_id = $1 AND kind = $2
-            RETURNING user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at
+            RETURNING user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at, namespaces
             "#,
         )
         .bind(snap.user_id)
@@ -832,6 +872,7 @@ impl Database {
         .bind(snap.ciphertext)
         .bind(snap.nonce)
         .bind(snap.key_version)
+        .bind(&snap.namespaces)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -845,7 +886,7 @@ impl Database {
     ) -> Result<Option<SyncSnapshotRow>, DbError> {
         let row = sqlx::query_as::<_, SyncSnapshotRow>(
             r#"
-            SELECT user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at
+            SELECT user_id, kind, device_id, through_server_seq, ciphertext, nonce, key_version, updated_at, namespaces
             FROM sync_snapshots
             WHERE user_id = $1 AND kind = $2
             "#,
@@ -855,6 +896,162 @@ impl Database {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    /// Delete ops covered by the named snapshot. The snapshot must exist, have
+    /// a positive `through_server_seq`, and declare the namespaces being pruned
+    /// (an empty requested namespace list means all namespaces it declares).
+    /// The request may not claim coverage past the snapshot's own
+    /// `through_server_seq`. Runs under the same per-user advisory lock as
+    /// `push_sync_ops` so pruning cannot race with a push committing.
+    pub async fn prune_sync_ops(
+        &self,
+        user_id: Uuid,
+        snapshot_kind: &str,
+        namespaces: &[String],
+        through_server_seq: i64,
+    ) -> Result<PruneSyncOpsResult, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let snapshot: Option<(i64, Vec<String>)> = sqlx::query_as(
+            r#"
+            SELECT through_server_seq, namespaces
+            FROM sync_snapshots
+            WHERE user_id = $1 AND kind = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(user_id)
+        .bind(snapshot_kind)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((snapshot_through, snapshot_namespaces)) = snapshot else {
+            tx.rollback().await?;
+            return Err(DbError::SnapshotNotFound);
+        };
+        if snapshot_through <= 0 {
+            tx.rollback().await?;
+            return Err(DbError::SnapshotInvalidThrough);
+        }
+        if snapshot_namespaces.is_empty() {
+            tx.rollback().await?;
+            return Err(DbError::SnapshotNoNamespaces);
+        }
+        let through = if through_server_seq == 0 {
+            snapshot_through
+        } else {
+            through_server_seq
+        };
+        if through < 0 || through > snapshot_through {
+            tx.rollback().await?;
+            return Err(DbError::SnapshotThroughExceeded);
+        }
+        let covered: Vec<String> = if namespaces.is_empty() {
+            snapshot_namespaces
+        } else {
+            for namespace in namespaces {
+                if !snapshot_namespaces.iter().any(|n| n == namespace) {
+                    tx.rollback().await?;
+                    return Err(DbError::SnapshotNamespaceNotCovered(namespace.clone()));
+                }
+            }
+            namespaces.to_vec()
+        };
+
+        let (deleted_count, deleted_bytes): (i64, i64) = sqlx::query_as(
+            r#"
+            WITH deleted AS (
+                DELETE FROM sync_ops
+                WHERE user_id = $1 AND server_seq <= $2 AND namespace = ANY($3)
+                RETURNING octet_length(ciphertext) AS ciphertext_bytes
+            )
+            SELECT COUNT(*)::bigint, COALESCE(SUM(ciphertext_bytes), 0)::bigint
+            FROM deleted
+            "#,
+        )
+        .bind(user_id)
+        .bind(through)
+        .bind(&covered)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let (remaining_count, highest): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT COUNT(*)::bigint, MAX(server_seq) FROM sync_ops WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(PruneSyncOpsResult {
+            deleted_count: deleted_count.max(0) as u64,
+            deleted_bytes: deleted_bytes.max(0) as u64,
+            remaining_count: remaining_count.max(0) as u64,
+            highest_server_seq: highest.unwrap_or(0).max(0) as u64,
+        })
+    }
+
+    pub async fn sync_stats(&self, user_id: Uuid) -> Result<SyncStats, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let (op_count, total_bytes, oldest, newest): (i64, i64, Option<i64>, Option<i64>) =
+            sqlx::query_as(
+                r#"
+                SELECT COUNT(*)::bigint,
+                       COALESCE(SUM(octet_length(ciphertext)), 0)::bigint,
+                       MIN(server_seq),
+                       MAX(server_seq)
+                FROM sync_ops
+                WHERE user_id = $1
+                "#,
+            )
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let snapshot_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM sync_snapshots WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let namespace_rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            r#"
+            SELECT namespace,
+                   COUNT(*)::bigint,
+                   COALESCE(SUM(octet_length(ciphertext)), 0)::bigint
+            FROM sync_ops
+            WHERE user_id = $1
+            GROUP BY namespace
+            ORDER BY namespace ASC
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(SyncStats {
+            op_count: op_count.max(0) as u64,
+            total_ciphertext_bytes: total_bytes.max(0) as u64,
+            oldest_server_seq: oldest.unwrap_or(0).max(0) as u64,
+            newest_server_seq: newest.unwrap_or(0).max(0) as u64,
+            snapshot_count: snapshot_count.max(0) as u64,
+            namespaces: namespace_rows
+                .into_iter()
+                .map(
+                    |(namespace, op_count, ciphertext_bytes)| NamespaceSyncStats {
+                        namespace,
+                        op_count: op_count.max(0) as u64,
+                        ciphertext_bytes: ciphertext_bytes.max(0) as u64,
+                    },
+                )
+                .collect(),
+        })
     }
 
     pub async fn create_jam_room(
@@ -973,6 +1170,17 @@ pub(crate) mod tests {
         }
     }
 
+    fn op_with(namespace: &str, client_seq: i64, ciphertext_len: usize) -> NewSyncOp {
+        NewSyncOp {
+            client_seq,
+            hlc_ms: client_seq,
+            namespace: namespace.into(),
+            ciphertext: vec![7; ciphertext_len],
+            nonce: vec![2],
+            key_version: 1,
+        }
+    }
+
     #[tokio::test]
     async fn a_reader_following_the_cursor_sees_every_concurrent_push() {
         let Some(db) = test_db().await else { return };
@@ -1027,6 +1235,28 @@ pub(crate) mod tests {
             ciphertext: payload,
             nonce: &[2],
             key_version: 1,
+            namespaces: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn snapshot_covering<'a>(
+        user_id: Uuid,
+        device_id: &'a str,
+        kind: &'a str,
+        payload: &'a [u8],
+        through_server_seq: i64,
+        namespaces: &[&str],
+    ) -> NewSyncSnapshot<'a> {
+        NewSyncSnapshot {
+            user_id,
+            device_id,
+            kind,
+            through_server_seq,
+            ciphertext: payload,
+            nonce: &[2],
+            key_version: 1,
+            namespaces: namespaces.iter().map(|ns| (*ns).to_string()).collect(),
         }
     }
 
@@ -1159,5 +1389,256 @@ pub(crate) mod tests {
             .count();
         assert_eq!(winners, 1);
         assert_eq!(conflicts, 1);
+    }
+
+    #[tokio::test]
+    async fn snapshot_namespaces_persist_through_conditional_writes() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+
+        let first = db
+            .put_snapshot(&snapshot_covering(
+                user,
+                "phone",
+                "compact",
+                &[1],
+                5,
+                &["favorites", "listens"],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.namespaces, vec!["favorites", "listens"]);
+        assert_eq!(first.through_server_seq, 5);
+        let stored = db.get_snapshot(user, "compact").await.unwrap().unwrap();
+        assert_eq!(stored.namespaces, vec!["favorites", "listens"]);
+
+        let expected = first.updated_at.timestamp_millis() as u64;
+        let updated = db
+            .put_snapshot_conditional(
+                &snapshot_covering(user, "desktop", "compact", &[9], 7, &["favorites"]),
+                Some(expected),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.namespaces, vec!["favorites"]);
+        assert_eq!(updated.through_server_seq, 7);
+        let stored = db.get_snapshot(user, "compact").await.unwrap().unwrap();
+        assert_eq!(stored.namespaces, vec!["favorites"]);
+    }
+
+    #[tokio::test]
+    async fn prune_deletes_only_covered_namespaces_at_or_below_through() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let batch = vec![
+            op_with("favorites", 1, 10),
+            op_with("listens", 2, 20),
+            op_with("play_counts", 3, 30),
+            op_with("favorites", 4, 40),
+            op_with("listens", 5, 50),
+            op_with("play_counts", 6, 60),
+            op_with("favorites", 7, 70),
+            op_with("listens", 8, 80),
+        ];
+        let (rows, _, _) = db.push_sync_ops(user, "phone", &batch).await.unwrap();
+        let seq = |client_seq: i64| {
+            rows.iter()
+                .find(|row| row.client_seq == client_seq)
+                .unwrap()
+                .server_seq
+        };
+        db.put_snapshot(&snapshot_covering(
+            user,
+            "phone",
+            "compact",
+            &[1],
+            seq(5),
+            &["favorites", "listens"],
+        ))
+        .await
+        .unwrap();
+
+        let favorites_only = db
+            .prune_sync_ops(user, "compact", &["favorites".to_string()], 0)
+            .await
+            .unwrap();
+        assert_eq!(favorites_only.deleted_count, 2);
+        assert_eq!(favorites_only.deleted_bytes, 50);
+        assert_eq!(favorites_only.remaining_count, 6);
+        assert_eq!(favorites_only.highest_server_seq, seq(8) as u64);
+
+        let rest = db.prune_sync_ops(user, "compact", &[], 0).await.unwrap();
+        assert_eq!(rest.deleted_count, 2);
+        assert_eq!(rest.deleted_bytes, 70);
+        assert_eq!(rest.remaining_count, 4);
+        assert_eq!(rest.highest_server_seq, seq(8) as u64);
+
+        let (remaining, _, _) = db.pull_sync_ops(user, 0, None, 100).await.unwrap();
+        let kept: Vec<(i64, String)> = remaining
+            .into_iter()
+            .map(|row| (row.client_seq, row.namespace))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                (3, "play_counts".to_string()),
+                (6, "play_counts".to_string()),
+                (7, "favorites".to_string()),
+                (8, "listens".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_respects_requested_through_and_reports_empty_log() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let batch = vec![
+            op_with("favorites", 1, 10),
+            op_with("favorites", 2, 20),
+            op_with("favorites", 3, 30),
+        ];
+        let (rows, _, _) = db.push_sync_ops(user, "phone", &batch).await.unwrap();
+        let seq = |client_seq: i64| {
+            rows.iter()
+                .find(|row| row.client_seq == client_seq)
+                .unwrap()
+                .server_seq
+        };
+        db.put_snapshot(&snapshot_covering(
+            user,
+            "phone",
+            "compact",
+            &[1],
+            seq(3),
+            &["favorites"],
+        ))
+        .await
+        .unwrap();
+
+        let pruned = db
+            .prune_sync_ops(user, "compact", &["favorites".to_string()], seq(2))
+            .await
+            .unwrap();
+        assert_eq!(pruned.deleted_count, 2);
+        assert_eq!(pruned.deleted_bytes, 30);
+        assert_eq!(pruned.remaining_count, 1);
+        assert_eq!(pruned.highest_server_seq, seq(3) as u64);
+
+        let all = db.prune_sync_ops(user, "compact", &[], 0).await.unwrap();
+        assert_eq!(all.deleted_count, 1);
+        assert_eq!(all.deleted_bytes, 30);
+        assert_eq!(all.remaining_count, 0);
+        assert_eq!(all.highest_server_seq, 0);
+    }
+
+    #[tokio::test]
+    async fn prune_rejects_invalid_snapshot_state() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+
+        let missing = db
+            .prune_sync_ops(user, "compact", &[], 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, DbError::SnapshotNotFound));
+
+        db.put_snapshot(&snapshot_covering(user, "phone", "empty", &[1], 5, &[]))
+            .await
+            .unwrap();
+        let empty = db.prune_sync_ops(user, "empty", &[], 0).await.unwrap_err();
+        assert!(matches!(empty, DbError::SnapshotNoNamespaces));
+
+        db.put_snapshot(&snapshot_covering(
+            user,
+            "phone",
+            "zero",
+            &[1],
+            0,
+            &["favorites"],
+        ))
+        .await
+        .unwrap();
+        let zero = db.prune_sync_ops(user, "zero", &[], 0).await.unwrap_err();
+        assert!(matches!(zero, DbError::SnapshotInvalidThrough));
+
+        db.put_snapshot(&snapshot_covering(
+            user,
+            "phone",
+            "covered",
+            &[1],
+            5,
+            &["favorites"],
+        ))
+        .await
+        .unwrap();
+        let uncovered = db
+            .prune_sync_ops(user, "covered", &["listens".to_string()], 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            uncovered,
+            DbError::SnapshotNamespaceNotCovered(namespace) if namespace == "listens"
+        ));
+        let beyond = db
+            .prune_sync_ops(user, "covered", &["favorites".to_string()], 6)
+            .await
+            .unwrap_err();
+        assert!(matches!(beyond, DbError::SnapshotThroughExceeded));
+    }
+
+    #[tokio::test]
+    async fn sync_stats_reports_counts_bytes_sequences_and_namespaces() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+
+        let empty = db.sync_stats(user).await.unwrap();
+        assert_eq!(empty.op_count, 0);
+        assert_eq!(empty.total_ciphertext_bytes, 0);
+        assert_eq!(empty.oldest_server_seq, 0);
+        assert_eq!(empty.newest_server_seq, 0);
+        assert_eq!(empty.snapshot_count, 0);
+        assert!(empty.namespaces.is_empty());
+
+        let batch = vec![
+            op_with("favorites", 1, 10),
+            op_with("listens", 2, 25),
+            op_with("favorites", 3, 15),
+        ];
+        let (rows, _, _) = db.push_sync_ops(user, "phone", &batch).await.unwrap();
+        let oldest = rows.first().unwrap().server_seq;
+        let newest = rows.last().unwrap().server_seq;
+        db.put_snapshot(&snapshot_covering(
+            user,
+            "phone",
+            "compact",
+            &[1],
+            newest,
+            &["favorites"],
+        ))
+        .await
+        .unwrap();
+
+        let stats = db.sync_stats(user).await.unwrap();
+        assert_eq!(stats.op_count, 3);
+        assert_eq!(stats.total_ciphertext_bytes, 50);
+        assert_eq!(stats.oldest_server_seq, oldest as u64);
+        assert_eq!(stats.newest_server_seq, newest as u64);
+        assert_eq!(stats.snapshot_count, 1);
+        assert_eq!(
+            stats.namespaces,
+            vec![
+                NamespaceSyncStats {
+                    namespace: "favorites".into(),
+                    op_count: 2,
+                    ciphertext_bytes: 25,
+                },
+                NamespaceSyncStats {
+                    namespace: "listens".into(),
+                    op_count: 1,
+                    ciphertext_bytes: 25,
+                },
+            ]
+        );
     }
 }

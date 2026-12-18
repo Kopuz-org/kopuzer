@@ -33,6 +33,8 @@ pub struct Metrics {
     pub auth_failures_total: IntCounter,
     pub rate_limit_blocks_total: IntCounter,
     pub sync_ops_pushed_total: IntCounter,
+    pub sync_ops_pruned_total: IntCounter,
+    pub sync_ops_pruned_bytes_total: IntCounter,
     pub active_device_tunnels: IntGauge,
     pub active_jam_members: IntGauge,
 }
@@ -57,6 +59,14 @@ impl Metrics {
             "kopuzer_sync_ops_pushed_total",
             "Total encrypted sync ops persisted",
         )?;
+        let sync_ops_pruned_total = IntCounter::new(
+            "kopuzer_sync_ops_pruned_total",
+            "Total encrypted sync ops removed by snapshot pruning",
+        )?;
+        let sync_ops_pruned_bytes_total = IntCounter::new(
+            "kopuzer_sync_ops_pruned_bytes_total",
+            "Total ciphertext bytes removed by snapshot pruning",
+        )?;
         let active_device_tunnels = IntGauge::new(
             "kopuzer_active_device_tunnels",
             "Currently connected remote-control device streams",
@@ -70,6 +80,8 @@ impl Metrics {
         registry.register(Box::new(auth_failures_total.clone()))?;
         registry.register(Box::new(rate_limit_blocks_total.clone()))?;
         registry.register(Box::new(sync_ops_pushed_total.clone()))?;
+        registry.register(Box::new(sync_ops_pruned_total.clone()))?;
+        registry.register(Box::new(sync_ops_pruned_bytes_total.clone()))?;
         registry.register(Box::new(active_device_tunnels.clone()))?;
         registry.register(Box::new(active_jam_members.clone()))?;
 
@@ -79,6 +91,8 @@ impl Metrics {
             auth_failures_total,
             rate_limit_blocks_total,
             sync_ops_pushed_total,
+            sync_ops_pruned_total,
+            sync_ops_pruned_bytes_total,
             active_device_tunnels,
             active_jam_members,
         })
