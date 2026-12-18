@@ -1,8 +1,9 @@
 //! Lightweight Axum HTTP server for Kubernetes liveness/readiness probes
 //! (`/healthz`, `/readyz`), optional Prometheus metrics (`/metrics`),
 //! OAuth browser callback handoff pages (`/oauth/{provider}/callback`),
-//! public playlist share handoff pages (`/s/playlists/{token}`), and public
-//! listening stats recap share pages (`/recap/{token}`).
+//! public playlist share handoff pages (`/s/playlists/{token}`), public
+//! listening stats recap share pages (`/recap/{token}`), and the static web
+//! player (`/`, `/app.js`, `/styles.css`).
 
 use std::collections::HashMap;
 
@@ -15,8 +16,14 @@ use axum::{Form, Router};
 use crate::grpc::AppState;
 use crate::stats::{RecapSnapshot, render_recap_html, render_recap_svg};
 
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const APP_JS: &str = include_str!("../web/app.js");
+const STYLES_CSS: &str = include_str!("../web/styles.css");
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' http: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let web_enabled = state.config.web_player_enabled;
+    let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
@@ -24,7 +31,63 @@ pub fn router(state: AppState) -> Router {
         .route("/oauth/{provider}/callback", post(oauth_callback_post))
         .route("/recap/{file}", get(recap_public))
         .route("/s/playlists/{token}", get(playlist_share_page))
-        .with_state(state)
+        .with_state(state);
+    app.merge(web_assets_router(web_enabled))
+}
+
+fn web_assets_router(enabled: bool) -> Router {
+    if enabled {
+        Router::new()
+            .route("/", get(serve_index))
+            .route("/app.js", get(serve_app_js))
+            .route("/styles.css", get(serve_styles_css))
+            .route("/favicon.ico", get(favicon))
+    } else {
+        Router::new()
+            .route("/", get(web_not_found))
+            .route("/app.js", get(web_not_found))
+            .route("/styles.css", get(web_not_found))
+            .route("/favicon.ico", get(web_not_found))
+    }
+}
+
+fn static_asset(body: &'static str, content_type: &'static str) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    (headers, body).into_response()
+}
+
+async fn serve_index() -> Response {
+    static_asset(INDEX_HTML, "text/html; charset=utf-8")
+}
+
+async fn serve_app_js() -> Response {
+    static_asset(APP_JS, "text/javascript; charset=utf-8")
+}
+
+async fn serve_styles_css() -> Response {
+    static_asset(STYLES_CSS, "text/css; charset=utf-8")
+}
+
+async fn favicon() -> Response {
+    (
+        StatusCode::NO_CONTENT,
+        [(header::CACHE_CONTROL, "no-cache")],
+    )
+        .into_response()
+}
+
+async fn web_not_found() -> Response {
+    (StatusCode::NOT_FOUND, "web player disabled").into_response()
 }
 
 async fn healthz() -> &'static str {
@@ -272,6 +335,8 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
 
+    use axum::body::Body;
+    use axum::http::Request;
     use chrono::{DateTime, Duration, Utc};
     use kopuzer_proto::v1::stats_service_server::StatsService;
     use kopuzer_proto::v1::{
@@ -280,6 +345,8 @@ mod tests {
     };
     use tokio::net::TcpListener;
     use uuid::Uuid;
+
+    use tower::ServiceExt;
 
     use crate::db::tests::{test_db, test_user};
     use crate::db::{Database, NewRecapShare};
@@ -518,5 +585,71 @@ mod tests {
         assert!(!page.contains("<b>My & Playlist</b>"));
         assert!(page.contains("kopuz://playlist/share?token=abc_DEF-123"));
         assert!(page.contains("window.location.hash"));
+    }
+
+    async fn get(uri: &str) -> Response {
+        web_assets_router(true)
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn serves_web_player_assets_with_csp() {
+        let index = get("/").await;
+        assert_eq!(index.status(), StatusCode::OK);
+        assert_eq!(
+            index.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert!(
+            index
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("script-src 'self'")
+        );
+        assert_eq!(
+            index.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+
+        let js = get("/app.js").await;
+        assert_eq!(js.status(), StatusCode::OK);
+        assert!(
+            js.headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/javascript")
+        );
+
+        let css = get("/styles.css").await;
+        assert_eq!(css.status(), StatusCode::OK);
+        assert!(
+            css.headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/css")
+        );
+
+        let favicon = get("/favicon.ico").await;
+        assert_eq!(favicon.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn web_routes_are_404_when_disabled() {
+        for uri in ["/", "/app.js", "/styles.css", "/favicon.ico"] {
+            let response = web_assets_router(false)
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
     }
 }

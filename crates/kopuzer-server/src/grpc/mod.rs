@@ -222,6 +222,8 @@ pub(crate) mod test_support {
                 negative_ttl: Duration::from_secs(300),
             },
             self_host: SelfHostConfig::default(),
+            web_player_enabled: true,
+            web_player_allowed_origins: vec!["*".into()],
             scrobble: ScrobbleConfig::default(),
         });
         let library = Arc::new(

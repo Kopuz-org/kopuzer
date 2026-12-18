@@ -29,7 +29,8 @@ Kopuzer provides nine capabilities that benefit from an always-on, horizontally 
 flowchart LR
     Desktop["Kopuz Desktop"] -->|gRPC HTTP/2 :50051| Ingress["Ingress / Load Balancer (TLS)"]
     Mobile["Kopuz Mobile"] -->|gRPC HTTP/2 :50051| Ingress
-    Browser["OAuth Browser Callback"] -->|HTTPS :8080| Ingress
+    Browser["Web Player + gRPC-web (HTTP/1.1) :8080 / :50051"] --> Ingress
+    OAuthBrowser["OAuth Browser Callback"] -->|HTTPS :8080| Ingress
 
     Ingress --> Pod1["kopuzer Pod 1"]
     Ingress --> Pod2["kopuzer Pod N"]
@@ -55,8 +56,8 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LockerService`, `MetadataService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
-| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page), public `/recap/{token}` and `/recap/{token}.svg` share cards |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC + HTTP/1.1 gRPC-web | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LockerService`, `MetadataService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1`, and gRPC-web browser access |
+| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page), public `/recap/{token}` and `/recap/{token}.svg` share cards, and the web player static assets (`/`, `/app.js`, `/styles.css`, `/favicon.ico`) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
 
@@ -69,7 +70,7 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `SyncService` | `PushOps`, `PullOps`, `PutSnapshot`, `GetSnapshot`, `WatchOps` | Server stream (`WatchOps`) | Bearer JWT |
 | `BackupService` | `UploadBackup`, `ListBackups`, `GetBackup`, `DeleteBackup` | Unary | Bearer JWT |
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
-| `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
+| `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream`, `SendJamFrame`, `WatchJamRoom` | Bidi stream (`JamStream`), server stream (`WatchJamRoom`) | Bearer JWT |
 | `LockerService` | `UploadTrack`, `ListTracks`, `GetTrack`, `DeleteTrack`, `StreamTrack`, `GetUsage` | Client stream (`UploadTrack`), server stream (`StreamTrack`) | Bearer JWT |
 | `MetadataService` | `GetLyrics`, `GetCoverArt`, `GetTrackMetadata` | Unary | Bearer JWT |
 | `LibraryService` | `ListTracks`, `GetTrack`, `StreamTrack`, `Rescan`, `GetStats` | Server stream (`StreamTrack`) | Bearer JWT |
@@ -79,6 +80,17 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `SocialService` | `GetPlaylistShare` | Unary | Public by share token |
 | `ScrobbleService` | `GetSettings`, `UpdateSettings`, `SubmitScrobbles`, `ListScrobbleQueue`, `RetryScrobbles` | Unary | Bearer JWT |
 | `StatsService` | `GetSettings`, `UpdateSettings`, `RecordListens`, `GetRecap`, `CreateRecapShare`, `DeleteRecapShare` | Unary | Bearer JWT |
+
+### Web Player, gRPC-web & CORS
+
+The server hosts a dependency-free browser client from the HTTP listener (`/`, `/app.js`, `/styles.css`, `/favicon.ico`) and exposes the same API over gRPC-web on the gRPC listener via `tonic-web`. The Tonic server enables HTTP/1.1 alongside HTTP/2 so existing native clients, health checks, and reflection keep working unchanged.
+
+- `WEB_PLAYER_ENABLED` (default `true`) controls whether the static web routes respond. When disabled they return `404`; the gRPC-web layer remains active.
+- `WEB_PLAYER_ALLOWED_ORIGINS` is a comma-separated CORS allowlist (default `*`). Methods `GET`, `POST`, `OPTIONS` are allowed with the gRPC-web headers (`content-type`, `authorization`, `x-grpc-web`, `x-user-agent`, `grpc-timeout`) and exposed trailer headers (`grpc-status`, `grpc-message`, `grpc-status-details-bin`).
+- The web client authenticates with bearer access tokens kept in `sessionStorage`, refreshes expired tokens once through `RefreshToken`, and never uses cookies. TLS terminates at the ingress in production; browser apps served over HTTPS must call an HTTPS gRPC-web endpoint.
+- Static responses carry a strict `Content-Security-Policy` allowing only self-hosted scripts/styles and `blob:` media, plus `Cache-Control: no-cache`.
+- The browser uses the unary/server-streaming Jam RPCs `SendJamFrame` and `WatchJamRoom` because gRPC-web does not support bidirectional streams. Playback controls, queue mutations, presence, policy enforcement, and clock synchronization match `JamStream`. Locker (`LockerService`), self-hosted library (`LibraryService`), and public room discovery (`SocialService`) calls are made by method path and show an unavailable notice when those optional services are not registered.
+- The web player UI supports login/register, Locker and self-host library playback through streamed `StreamTrack` chunks, online device listing with pre-encrypted remote command relay, and Jam room creation, joining, queue/playback control, and clock ping display.
 
 ## 4. Authentication & Security Architecture
 
@@ -212,6 +224,7 @@ The portable profile (sources without credentials, themes, layout, playback and 
 ### Clock Synchronization & Drift Control
 
 - Every `JamSetPlayback` stamps `anchor_server_ms = Utc::now().timestamp_millis()` and increments `rev` before persisting to PostgreSQL and publishing to Redis channel `kopuzer:jam:{room_id}`.
+- `SendJamFrame` applies `JamClientFrame` payloads through the same policy checks as `JamStream` and returns `JamFrameAck`; `WatchJamRoom` registers presence, sends an initial room snapshot, and forwards live broadcasts until the client disconnects. Playback and queue frames are accepted only from a device that currently has `WatchJamRoom` or `JamStream` open for the room as the same user; otherwise the call fails with `FAILED_PRECONDITION`. A `JamClockPing` needs no presence and its `JamClockPong` is returned in `JamFrameAck.clock_pong` to the sender only, so browser clients compute RTT and clock offset without a Redis round trip or fan-out to other members.
 - Clients measure clock offset against the hub via `JamClockPing` -> `JamClockPong { client_sent_ms, server_received_ms, server_sent_ms }`:
   - `rtt = client_received_ms - client_sent_ms`
   - `offset = ((server_received_ms - client_sent_ms) + (server_sent_ms - client_received_ms)) / 2`

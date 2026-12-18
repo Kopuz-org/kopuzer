@@ -543,6 +543,8 @@ mod tests {
                 positive_ttl: Duration::from_secs(3600),
                 negative_ttl: Duration::from_secs(300),
             },
+            web_player_enabled: true,
+            web_player_allowed_origins: vec!["*".into()],
             scrobble: ScrobbleConfig::default(),
         });
         let redis = fake_redis_store().await;

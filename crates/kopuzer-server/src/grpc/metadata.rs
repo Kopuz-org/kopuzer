@@ -1740,6 +1740,8 @@ mod tests {
                 negative_ttl,
             },
             self_host: SelfHostConfig::default(),
+            web_player_enabled: true,
+            web_player_allowed_origins: vec!["*".into()],
             scrobble: ScrobbleConfig::default(),
         };
         let redis = RedisStore::connect(&config.redis_url, config.rate_limit.clone())

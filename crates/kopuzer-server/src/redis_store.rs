@@ -415,6 +415,20 @@ impl RedisStore {
         Ok(())
     }
 
+    /// Whether `device_id` is currently present in the room as `user_id`.
+    pub async fn is_jam_member(
+        &self,
+        room_id: &str,
+        device_id: &str,
+        user_id: &str,
+    ) -> Result<bool> {
+        let mut conn = self.conn()?;
+        let raw: Option<String> = conn.hget(jam_members_key(room_id), device_id).await?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<JamPresence>(&s).ok())
+            .is_some_and(|p| p.user_id == user_id))
+    }
+
     /// Everyone connected to the room, earliest joiner first.
     pub async fn list_jam_members(&self, room_id: &str) -> Result<Vec<JamPresence>> {
         let mut conn = self.conn()?;

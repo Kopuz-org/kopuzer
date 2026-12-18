@@ -25,6 +25,8 @@ pub struct Config {
     pub pairing: PairingConfig,
     pub backup: BackupConfig,
     pub telemetry: TelemetryConfig,
+    pub web_player_enabled: bool,
+    pub web_player_allowed_origins: Vec<String>,
     pub metadata: MetadataConfig,
     pub self_host: SelfHostConfig,
     pub scrobble: ScrobbleConfig,
@@ -489,6 +491,11 @@ impl Config {
                 prometheus_metrics_enabled: bool_env("PROMETHEUS_METRICS_ENABLED", otel_enabled),
                 json_logs: bool_env("LOG_JSON", false),
             },
+            web_player_enabled: bool_env("WEB_PLAYER_ENABLED", true),
+            web_player_allowed_origins: parse_allowed_origins(&env_or(
+                "WEB_PLAYER_ALLOWED_ORIGINS",
+                "*",
+            )),
             metadata: MetadataConfig {
                 enabled: bool_env("METADATA_CACHE_ENABLED", true),
                 lrclib_base_url: base_url_env("LRCLIB_BASE_URL", "https://lrclib.net"),
@@ -526,6 +533,14 @@ impl Config {
             },
         })
     }
+}
+
+fn parse_allowed_origins(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn base_url_env(key: &str, default: &str) -> String {
@@ -715,5 +730,15 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cfg.tmp_dir, PathBuf::from("/tmp/kopuzer"));
+    }
+
+    #[test]
+    fn parses_comma_separated_origins() {
+        assert_eq!(parse_allowed_origins("*"), vec!["*"]);
+        assert_eq!(
+            parse_allowed_origins(" https://app.kopuz.app , http://localhost:8080 ,,"),
+            vec!["https://app.kopuz.app", "http://localhost:8080"]
+        );
+        assert!(parse_allowed_origins("   ").is_empty());
     }
 }

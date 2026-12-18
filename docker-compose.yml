@@ -11,8 +11,8 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "50051:50051" # gRPC (Auth, Sync, Backup, RemoteControl, Jam, Locker, Metadata, Library, Pairing, Social, Scrobble, Stats)
-      - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks, playlist shares, recap shares)
+      - "50051:50051" # gRPC (Auth, Sync, Backup, RemoteControl, Jam, Locker, Metadata, Library, Pairing, Social, Scrobble, Stats) over HTTP/2 and gRPC-web
+      - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks, playlist shares, recap shares, web player)
     volumes:
       - locker_data:/var/lib/kopuzer/locker
       # Self-host music library (optional): mount a read-only music folder and set
@@ -48,6 +48,9 @@ services:
       WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-localhost}
       WEBAUTHN_RP_ORIGIN: ${WEBAUTHN_RP_ORIGIN:-http://localhost:8080}
       WEBAUTHN_RP_NAME: ${WEBAUTHN_RP_NAME:-Kopuz}
+      # Web player (browser client over gRPC-web)
+      WEB_PLAYER_ENABLED: ${WEB_PLAYER_ENABLED:-true}
+      WEB_PLAYER_ALLOWED_ORIGINS: ${WEB_PLAYER_ALLOWED_ORIGINS:-*}
       # Music locker: local volume by default; set LOCKER_STORAGE_BACKEND=s3 for S3/MinIO (optional)
       LOCKER_STORAGE_BACKEND: ${LOCKER_STORAGE_BACKEND:-local}
       LOCKER_DATA_DIR: ${LOCKER_DATA_DIR:-/var/lib/kopuzer/locker}
