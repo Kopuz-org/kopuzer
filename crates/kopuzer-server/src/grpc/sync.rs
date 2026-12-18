@@ -1,10 +1,13 @@
+use std::collections::HashSet;
 use std::pin::Pin;
 
 use futures_util::StreamExt;
 use kopuzer_proto::v1::sync_service_server::SyncService;
 use kopuzer_proto::v1::{
-    EncryptedOp, GetSnapshotRequest, IncomingOp, PullOpsRequest, PullOpsResponse, PushOpsRequest,
-    PushOpsResponse, PutSnapshotRequest, SnapshotMeta, SnapshotResponse, WatchOpsRequest,
+    EncryptedOp, GetSnapshotRequest, GetSyncStatsRequest, GetSyncStatsResponse, IncomingOp,
+    NamespaceStats, PruneOpsRequest, PruneOpsResponse, PullOpsRequest, PullOpsResponse,
+    PushOpsRequest, PushOpsResponse, PutSnapshotRequest, SnapshotMeta, SnapshotResponse,
+    WatchOpsRequest,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -23,6 +26,7 @@ const MAX_OP_CIPHERTEXT: usize = 64 * 1024;
 const MAX_SNAPSHOT_CIPHERTEXT: usize = 2 * 1024 * 1024;
 const MAX_NONCE: usize = 64;
 const MAX_TAG: usize = 64;
+const MAX_SNAPSHOT_NAMESPACES: usize = 32;
 
 /// The device a write is recorded under. It must be the one the access token
 /// was issued to: otherwise a session could push ops as another device, and
@@ -73,6 +77,24 @@ fn check_ops(ops: &[IncomingOp]) -> Result<(), Status> {
         let what = format!("op {index}");
         check_tag(&format!("{what} namespace"), &op.namespace)?;
         check_sealed(&what, &op.ciphertext, &op.nonce, MAX_OP_CIPHERTEXT)?;
+    }
+    Ok(())
+}
+
+fn check_namespaces(namespaces: &[String]) -> Result<(), Status> {
+    if namespaces.len() > MAX_SNAPSHOT_NAMESPACES {
+        return Err(Status::invalid_argument(format!(
+            "at most {MAX_SNAPSHOT_NAMESPACES} namespaces can be declared per request"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(namespaces.len());
+    for (index, namespace) in namespaces.iter().enumerate() {
+        check_tag(&format!("namespace {index}"), namespace)?;
+        if !seen.insert(namespace.as_str()) {
+            return Err(Status::invalid_argument(format!(
+                "duplicate namespace: {namespace}"
+            )));
+        }
     }
     Ok(())
 }
@@ -243,6 +265,7 @@ impl SyncService for SyncGrpc {
         let auth = self.state.authenticate(&request)?;
         let req = request.into_inner();
         check_tag("snapshot kind", &req.kind)?;
+        check_namespaces(&req.namespaces)?;
         check_sealed(
             "snapshot",
             &req.ciphertext,
@@ -262,6 +285,7 @@ impl SyncService for SyncGrpc {
                     ciphertext: &req.ciphertext,
                     nonce: &req.nonce,
                     key_version: req.key_version as i32,
+                    namespaces: req.namespaces,
                 },
                 req.expected_updated_at_unix_ms,
             )
@@ -297,6 +321,74 @@ impl SyncService for SyncGrpc {
             },
         }))
     }
+
+    #[tracing::instrument(skip(self, request))]
+    async fn prune_ops(
+        &self,
+        request: Request<PruneOpsRequest>,
+    ) -> Result<Response<PruneOpsResponse>, Status> {
+        let auth = self.state.authenticate(&request)?;
+        let req = request.into_inner();
+        check_tag("snapshot kind", &req.snapshot_kind)?;
+        check_namespaces(&req.namespaces)?;
+        let through = i64::try_from(req.through_server_seq)
+            .map_err(|_| Status::invalid_argument("through_server_seq is too large"))?;
+        let result = self
+            .state
+            .db
+            .prune_sync_ops(
+                auth.user_id,
+                req.snapshot_kind.trim(),
+                &req.namespaces,
+                through,
+            )
+            .await
+            .map_err(prune_ops_error)?;
+        self.state
+            .metrics
+            .sync_ops_pruned_total
+            .inc_by(result.deleted_count);
+        self.state
+            .metrics
+            .sync_ops_pruned_bytes_total
+            .inc_by(result.deleted_bytes);
+        Ok(Response::new(PruneOpsResponse {
+            deleted_count: result.deleted_count,
+            deleted_bytes: result.deleted_bytes,
+            remaining_count: result.remaining_count,
+            highest_server_seq: result.highest_server_seq,
+        }))
+    }
+
+    #[tracing::instrument(skip(self, request))]
+    async fn get_sync_stats(
+        &self,
+        request: Request<GetSyncStatsRequest>,
+    ) -> Result<Response<GetSyncStatsResponse>, Status> {
+        let auth = self.state.authenticate(&request)?;
+        let stats = self
+            .state
+            .db
+            .sync_stats(auth.user_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(GetSyncStatsResponse {
+            op_count: stats.op_count,
+            total_ciphertext_bytes: stats.total_ciphertext_bytes,
+            oldest_server_seq: stats.oldest_server_seq,
+            newest_server_seq: stats.newest_server_seq,
+            snapshot_count: stats.snapshot_count,
+            namespaces: stats
+                .namespaces
+                .into_iter()
+                .map(|namespace| NamespaceStats {
+                    namespace: namespace.namespace,
+                    op_count: namespace.op_count,
+                    ciphertext_bytes: namespace.ciphertext_bytes,
+                })
+                .collect(),
+        }))
+    }
 }
 
 fn op_to_proto(row: SyncOpRow) -> EncryptedOp {
@@ -320,6 +412,7 @@ fn snapshot_meta(row: &SyncSnapshotRow) -> SnapshotMeta {
         through_server_seq: row.through_server_seq as u64,
         key_version: row.key_version as u32,
         updated_at_unix_ms: row.updated_at.timestamp_millis(),
+        namespaces: row.namespaces.clone(),
     }
 }
 
@@ -328,6 +421,25 @@ fn put_snapshot_error(error: DbError) -> Status {
         DbError::SnapshotConflict => Status::aborted(
             "snapshot does not match expected_updated_at_unix_ms; pull, merge and retry",
         ),
+        other => Status::internal(other.to_string()),
+    }
+}
+
+fn prune_ops_error(error: DbError) -> Status {
+    match error {
+        DbError::SnapshotNotFound => Status::failed_precondition("snapshot not found"),
+        DbError::SnapshotInvalidThrough => {
+            Status::failed_precondition("snapshot through_server_seq must be greater than zero")
+        }
+        DbError::SnapshotNoNamespaces => {
+            Status::failed_precondition("snapshot does not declare any namespaces")
+        }
+        DbError::SnapshotThroughExceeded => Status::failed_precondition(
+            "requested through_server_seq exceeds the snapshot's through_server_seq",
+        ),
+        DbError::SnapshotNamespaceNotCovered(namespace) => {
+            Status::failed_precondition(format!("snapshot does not cover namespace {namespace}"))
+        }
         other => Status::internal(other.to_string()),
     }
 }
@@ -495,6 +607,49 @@ mod validation_tests {
         assert_eq!(
             put_snapshot_error(DbError::NotFound).code(),
             tonic::Code::Internal
+        );
+    }
+
+    #[test]
+    fn snapshot_namespaces_are_bounded_and_unique() {
+        assert!(check_namespaces(&[]).is_ok());
+        assert!(check_namespaces(&["favorites".to_string()]).is_ok());
+        assert!(check_namespaces(&["".to_string()]).is_err());
+        assert!(check_namespaces(&["  ".to_string()]).is_err());
+        assert!(check_namespaces(&["a".repeat(MAX_TAG)]).is_ok());
+        assert!(check_namespaces(&["a".repeat(MAX_TAG + 1)]).is_err());
+        assert!(check_namespaces(&["favorites".to_string(), "favorites".to_string()]).is_err());
+        let at_limit: Vec<String> = (0..MAX_SNAPSHOT_NAMESPACES)
+            .map(|i| format!("ns-{i}"))
+            .collect();
+        assert!(check_namespaces(&at_limit).is_ok());
+        let over_limit: Vec<String> = (0..=MAX_SNAPSHOT_NAMESPACES)
+            .map(|i| format!("ns-{i}"))
+            .collect();
+        assert!(check_namespaces(&over_limit).is_err());
+    }
+
+    #[test]
+    fn prune_rejections_map_to_failed_precondition() {
+        assert_eq!(
+            prune_ops_error(DbError::SnapshotNotFound).code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            prune_ops_error(DbError::SnapshotInvalidThrough).code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            prune_ops_error(DbError::SnapshotNoNamespaces).code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            prune_ops_error(DbError::SnapshotThroughExceeded).code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            prune_ops_error(DbError::SnapshotNamespaceNotCovered("listens".into())).code(),
+            tonic::Code::FailedPrecondition
         );
     }
 }
