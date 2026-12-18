@@ -1092,9 +1092,6 @@ impl Database {
         Ok(row)
     }
 
-    /// Deletes a track owned by `user_id`. Returns `(found, orphaned_object_key)`
-    /// where the key is set when the blob's reference count reached zero and the
-    /// blob row has been removed.
     /// Delete one of the user's tracks. When it was the last reference to its
     /// blob, `delete_blob` removes the stored object *before* the transaction
     /// commits, while the blob row is still locked: a concurrent upload of the
