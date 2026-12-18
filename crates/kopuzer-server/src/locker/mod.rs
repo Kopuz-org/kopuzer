@@ -83,6 +83,8 @@ pub struct Locker {
     storage: BlobStore,
     config: Arc<LockerConfig>,
     transcode: TranscodeConfig,
+    /// Bounds concurrent ffmpeg jobs (`TRANSCODE_MAX_CONCURRENT`).
+    transcode_slots: Arc<tokio::sync::Semaphore>,
     metrics: Arc<Metrics>,
 }
 
@@ -154,6 +156,9 @@ impl Locker {
             storage,
             config: Arc::new(config.clone()),
             transcode: config.transcode.clone(),
+            transcode_slots: Arc::new(tokio::sync::Semaphore::new(
+                config.transcode.max_concurrent.max(1),
+            )),
             metrics,
         })
     }
@@ -436,6 +441,46 @@ impl Locker {
         ))
     }
 
+    /// A cache hit read without the per-transcode lock, or `None` on a miss.
+    async fn cached_transcode(
+        &self,
+        blob_hash: &str,
+        target: TranscodeTarget,
+        cache_path: &Path,
+    ) -> Result<Option<CachedTranscode>, Status> {
+        let Some(existing) = self
+            .db
+            .transcode_cache_get(blob_hash, target.quality_code)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        if existing.content_type != target.content_type {
+            return Ok(None);
+        }
+        let Ok(file) = tokio::fs::File::open(cache_path).await else {
+            return Ok(None);
+        };
+        let Ok(metadata) = file.metadata().await else {
+            return Ok(None);
+        };
+        if metadata.len() != existing.size_bytes.max(0) as u64 {
+            return Ok(None);
+        }
+        self.db
+            .transcode_cache_touch(blob_hash, target.quality_code)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        self.metrics.transcode_cache_hits_total.inc();
+        Ok(Some(CachedTranscode {
+            file,
+            size_bytes: metadata.len(),
+            content_type: target.content_type.to_string(),
+            evicted_keys: Vec::new(),
+        }))
+    }
+
     async fn ensure_transcoded(
         &self,
         row: &LockerTrackRow,
@@ -452,6 +497,21 @@ impl Locker {
         let config = self.transcode.clone();
         let blob_hash = row.blob_hash.clone();
         let source_key = row.object_key.clone();
+
+        // Serve a finished transcode without queueing: only misses wait for a
+        // slot, and a miss holds a DB connection while ffmpeg runs, so the
+        // slot count also bounds pool use.
+        if let Some(hit) = self
+            .cached_transcode(&blob_hash, target, &cache_path)
+            .await?
+        {
+            return Ok(hit);
+        }
+        let _slot = self
+            .transcode_slots
+            .acquire()
+            .await
+            .map_err(|_| Status::unavailable("transcoding is shutting down"))?;
 
         let mut tx = self
             .db

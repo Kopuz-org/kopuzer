@@ -77,6 +77,7 @@ async fn setup_with(
         cache_dir: data_dir.join("transcodes"),
         cache_max_bytes: 256 * 1024 * 1024,
         timeout: Duration::from_secs(30),
+        max_concurrent: 2,
     };
     tweak(&mut transcode);
     let config = LockerConfig {
@@ -1226,5 +1227,92 @@ async fn deleting_the_last_copy_never_removes_a_concurrent_reupload() {
         env.locker.delete_track(bob, &uploaded.id).await.unwrap();
         assert!(!env.stored_path(&sha256(&data)).exists());
     }
+    env.cleanup().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transcodes_beyond_the_concurrency_limit_wait_their_turn() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = TRANSCODE_TEST_LOCK.lock().await;
+    if !ffmpeg_available() {
+        return;
+    }
+    // A wrapper that logs when each ffmpeg run starts and ends.
+    let dir = std::env::temp_dir().join(format!("kopuzer-ffmpeg-wrap-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("runs.log");
+    let script = dir.join("ffmpeg");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho start $(date +%s%N) >> '{log}'\nsleep 0.3\nffmpeg \"$@\"\nstatus=$?\necho end $(date +%s%N) >> '{log}'\nexit $status\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let Some(env) = setup_with(10 * 1024 * 1024, 1024 * 1024, |t| {
+        t.max_concurrent = 1;
+        t.ffmpeg_path = script.display().to_string();
+    })
+    .await
+    else {
+        return;
+    };
+    let user = env.user().await;
+    let track = upload(&env.locker, user, "tone.wav", &wav_pcm())
+        .await
+        .expect("upload wav");
+
+    // Three qualities are three separate cache misses.
+    let mut handles = Vec::new();
+    for quality in [
+        StreamQuality::Opus64,
+        StreamQuality::Opus96,
+        StreamQuality::Aac128,
+    ] {
+        let locker = env.locker.clone();
+        let track_id = track.id.clone();
+        handles.push(tokio::spawn(async move {
+            collect_stream(
+                &locker,
+                user,
+                StreamTrackRequest {
+                    track_id,
+                    quality: quality as i32,
+                    ..Default::default()
+                },
+            )
+            .await
+        }));
+    }
+    for handle in handles {
+        assert!(!handle.await.unwrap().unwrap().is_empty());
+    }
+
+    let mut running = 0i32;
+    let mut peak = 0i32;
+    let mut events: Vec<(u128, i32)> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (kind, at) = line.split_once(' ').unwrap();
+            (at.parse().unwrap(), if kind == "start" { 1 } else { -1 })
+        })
+        .collect();
+    events.sort();
+    assert_eq!(events.len(), 6);
+    for (_, delta) in events {
+        running += delta;
+        peak = peak.max(running);
+    }
+    assert_eq!(
+        peak, 1,
+        "ffmpeg runs overlapped despite TRANSCODE_MAX_CONCURRENT=1"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
     env.cleanup().await;
 }

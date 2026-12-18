@@ -107,6 +107,9 @@ pub struct TranscodeConfig {
     pub cache_dir: PathBuf,
     pub cache_max_bytes: u64,
     pub timeout: Duration,
+    /// ffmpeg jobs allowed at once. Each job also holds one database
+    /// connection for its whole run, so this bounds both CPU and pool use.
+    pub max_concurrent: usize,
 }
 
 impl TranscodeConfig {
@@ -133,12 +136,17 @@ impl TranscodeConfig {
         if timeout_secs < 1 {
             bail!("TRANSCODE_TIMEOUT_SECS must be at least 1");
         }
+        let max_concurrent = parse_u64_lookup(&lookup, "TRANSCODE_MAX_CONCURRENT", 2)?;
+        if max_concurrent < 1 {
+            bail!("TRANSCODE_MAX_CONCURRENT must be at least 1");
+        }
         Ok(Self {
             enabled,
             ffmpeg_path,
             cache_dir,
             cache_max_bytes,
             timeout: Duration::from_secs(timeout_secs),
+            max_concurrent: usize::try_from(max_concurrent).unwrap_or(usize::MAX),
         })
     }
 }

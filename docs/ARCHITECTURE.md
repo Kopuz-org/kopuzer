@@ -252,6 +252,7 @@ Configuration is validated at startup: `s3` requires endpoint, bucket, access ke
 | `TRANSCODE_CACHE_DIR` | `<LOCKER_DATA_DIR>/transcodes` | Local transcode cache root |
 | `TRANSCODE_CACHE_MAX_BYTES` | `10737418240` (10 GiB) | Cache size cap, must be > 0 |
 | `TRANSCODE_TIMEOUT_SECS` | `120` | Per-transcode timeout, minimum 1 |
+| `TRANSCODE_MAX_CONCURRENT` | `2` | ffmpeg jobs run at once; more wait. Each job holds one DB connection while it runs, minimum 1 |
 
 ## 9. Data Model & Redis Keyspace
 

@@ -58,6 +58,7 @@ services:
       TRANSCODE_CACHE_DIR: ${TRANSCODE_CACHE_DIR:-/var/lib/kopuzer/locker/transcodes}
       TRANSCODE_CACHE_MAX_BYTES: ${TRANSCODE_CACHE_MAX_BYTES:-10737418240}
       TRANSCODE_TIMEOUT_SECS: ${TRANSCODE_TIMEOUT_SECS:-120}
+      TRANSCODE_MAX_CONCURRENT: ${TRANSCODE_MAX_CONCURRENT:-2}
       # Telemetry (default OFF; enable with OTEL_ENABLED=true and `--profile telemetry`)
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}

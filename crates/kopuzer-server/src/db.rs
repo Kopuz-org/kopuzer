@@ -1223,6 +1223,21 @@ impl Database {
         Ok(row)
     }
 
+    pub async fn transcode_cache_touch(
+        &self,
+        blob_hash: &str,
+        quality: i16,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE transcode_cache SET last_accessed_at = clock_timestamp() WHERE blob_hash = $1 AND quality = $2",
+        )
+        .bind(blob_hash)
+        .bind(quality)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn transcode_cache_touch_tx(
         tx: &mut Transaction<'_, Postgres>,
         blob_hash: &str,
