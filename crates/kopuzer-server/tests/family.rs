@@ -100,6 +100,16 @@ fn unique_bytes(len: usize) -> Vec<u8> {
         .collect()
 }
 
+fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 /// Builds a small, valid mono 16-bit PCM WAV used to exercise transcoding.
 fn wav_pcm() -> Vec<u8> {
     let seed = *Uuid::new_v4().as_bytes();
@@ -945,18 +955,20 @@ async fn family_streams_own_and_shared_tracks_with_ranges() {
         .code(),
         Code::OutOfRange
     );
-    let transcoded = collect_family_stream(
-        &env.family,
-        adult,
-        StreamFamilyTrackRequest {
-            track_id: track.id.clone(),
-            quality: StreamQuality::Opus128 as i32,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert!(transcoded.starts_with(b"OggS"));
+    if ffmpeg_available() {
+        let transcoded = collect_family_stream(
+            &env.family,
+            adult,
+            StreamFamilyTrackRequest {
+                track_id: track.id.clone(),
+                quality: StreamQuality::Opus128 as i32,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(transcoded.starts_with(b"OggS"));
+    }
     // Non-member cannot stream a shared track.
     assert_eq!(
         collect_family_stream(
