@@ -9,6 +9,7 @@ Kopuzer provides three capabilities that benefit from an always-on, horizontally
 1. **End-to-End Encrypted State Sync (`SyncService`):** Lossless synchronization of listening logs, favorites, playlists, playlist folders, settings, and queue handoff snapshots across desktop and mobile devices, even when devices are never online simultaneously.
 2. **Anywhere Remote Control (`RemoteControlService`):** Encrypted bidirectional command relay between a user's online Kopuz daemons over any network (Wi-Fi or cellular) without NAT traversal or port forwarding.
 3. **Listen-Together Jam Rooms (`JamService`):** Real-time shared listening rooms with server-authoritative playback clocks and portable cross-backend track descriptors.
+4. **Opt-In Social Features (`SocialService`):** Friends, profile discovery, friend-only now-playing presence, encrypted playlist share links, and public Jam room discovery. Nothing is shared unless the user explicitly enables it.
 
 ### Design Principles
 
@@ -45,8 +46,8 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
-| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`) |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `SocialService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
+| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
 
@@ -59,6 +60,8 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `SyncService` | `PushOps`, `PullOps`, `PutSnapshot`, `GetSnapshot`, `WatchOps` | Server stream (`WatchOps`) | Bearer JWT |
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
 | `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
+| `SocialService` | `GetPrivacySettings`, `UpdatePrivacySettings`, `SearchProfiles`, `SendFriendRequest`, `RespondFriendRequest`, `RemoveFriend`, `ListFriends`, `ListFriendRequests`, `UpdateNowPlaying`, `GetNowPlaying`, `CreatePlaylistShare`, `RevokePlaylistShare`, `ListPublicJamRooms` | Unary | Bearer JWT |
+| `SocialService` | `GetPlaylistShare` | Unary | Public by share token |
 
 ## 4. Authentication & Security Architecture
 
@@ -157,8 +160,8 @@ The portable profile (sources without credentials, themes, layout, playback and 
 
 ### Room Lifecycle & Authorization
 
-- `CreateRoom` persists a room in `jam_rooms` with a 6-character uppercase invite code drawn from an unambiguous 32-character alphabet (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`).
-- `JoinRoom` resolves the invite code case-insensitively and returns the current `JamRoom` snapshot.
+- `CreateRoom` persists a room in `jam_rooms` with a 6-character uppercase invite code drawn from an unambiguous 32-character alphabet (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`). Rooms are private by default (`jam_rooms.is_public = FALSE`); `CreateRoomRequest.is_public` opts a room into public discovery.
+- `JoinRoom` resolves the invite code case-insensitively and returns the current `JamRoom` snapshot. Public rooms are still joined with the invite code; `ListPublicJamRooms` only advertises them to authenticated users.
 - `JamControlPolicy` is enforced server-side on every mutation frame:
   - `HOST_TRANSPORT_SHARED_QUEUE` (default): Host controls playback (`SetPlayback`) and removals; any member may `Enqueue`.
   - `EVERYONE`: Any room member may control playback, enqueue, and remove tracks.
@@ -177,9 +180,45 @@ The portable profile (sources without credentials, themes, layout, playback and 
 
 Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `album`, `duration_ms`, and optional `source_hints` (e.g. `ytmusic`, `spotify`). Each participant's Kopuz daemon resolves tracks against its own active source (Jellyfin, Navidrome, YouTube Music, Spotify, or local files).
 
-## 8. Data Model & Redis Keyspace
+## 8. Friends, Presence & Sharing (`SocialService`)
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql`)
+### Privacy Defaults
+
+All three privacy booleans live in `social_privacy_settings` and default to `false` for every user: `discoverable`, `share_now_playing`, and `allow_friend_requests`. `GetPrivacySettings` returns the stored row or all-false defaults. `UpdatePrivacySettings` is a replace-all update: proto3 booleans that are not set become `false`, so clients send the complete desired state.
+
+### Profile Discovery & Friendships
+
+- `SearchProfiles` returns at most 20 users with `discoverable = true`, excluding the caller. It matches `display_name ILIKE %query%` (with LIKE metacharacters escaped) or an exact case-insensitive email match when the query looks like an email. Blank queries return an empty list. Results expose `user_id`, `display_name`, `avatar_url`, and `relationship` (`none`, `friend`, `incoming_request`, or `outgoing_request`); email addresses are never returned.
+- `friendships` stores one canonical ordered pair `(user_low, user_high)` with `requested_by` and status `pending` or `accepted`.
+- `SendFriendRequest` requires an existing target other than the caller, with `discoverable = true` and `allow_friend_requests = true`. Existing accepted friendships and pending requests (in either direction) return `ALREADY_EXISTS`; a reverse pending request tells the caller to respond instead.
+- `RespondFriendRequest` is accepted only from the addressee (the party that is not `requested_by`) of a pending request. Accepting sets `accepted` and `responded_at`; rejecting deletes the pending row and returns a `rejected` `Friendship` without persisting it. `RemoveFriend` deletes an accepted pair. `ListFriends` returns accepted friends; `ListFriendRequests` returns incoming and outgoing pending requests.
+- Privacy changes affect discovery and new requests immediately, while accepted friendships remain until removed. Now-playing visibility is checked at read time.
+
+### Now Playing
+
+- `UpdateNowPlaying` requires `share_now_playing = true` and returns `FAILED_PRECONDITION` when sharing is disabled, except `clear = true`, which always deletes the caller's row. Field lengths are bounded (`source` <= 64 bytes, `track_key` <= 512, `title`/`artist`/`album` <= 512) and `position_ms` must be non-negative.
+- `social_now_playing` stores one row per user with `updated_at = NOW()` and nothing in Redis. `GetNowPlaying` is allowed for the caller or an accepted friend, requires the target's `share_now_playing = true` at read time, and returns `found = false` when the target has disabled sharing or the row is older than `SOCIAL_NOW_PLAYING_TTL_SECS` (default `600` seconds). `updated_at_unix_ms` is included.
+
+### Encrypted Playlist Shares
+
+- The server treats `ciphertext` as an opaque encrypted payload and never decrypts it. `CreatePlaylistShare` validates `title` (1 to 200 characters), non-empty `ciphertext` (at most 2 MiB), `nonce` (at most 64 bytes), `key_version`, and `expires_in_secs` (0 uses `PLAYLIST_SHARE_TTL_SECS`, default 90 days; negative values and values over 365 days are rejected).
+- Each share gets a 32-byte random URL-safe base64 token and returns `url_path = /s/playlists/{token}`. `GetPlaylistShare` is public by token and returns `NOT_FOUND` when missing, revoked, or expired. `RevokePlaylistShare` requires auth and the owner; revoking someone else's token returns `NOT_FOUND`.
+- `GET /s/playlists/{token}` serves a small HTML handoff page that displays the escaped share title and links to `kopuz://playlist/share?token=...`. Any URL fragment (for example a client-side decryption key) is preserved by a tiny inline script and passed to Kopuz locally; missing or expired tokens return 404.
+
+### Public Jam Rooms
+
+- `jam_rooms.is_public` defaults to `FALSE`; existing rooms remain private after migration. `ListPublicJamRooms` requires authentication, returns only `is_public = TRUE` rooms newest first (default limit 50, max 100), joins the host display name, and includes `invite_code` and `policy`. Joining still requires the invite code.
+
+### Social Configuration
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `SOCIAL_NOW_PLAYING_TTL_SECS` | `600` | Maximum age of a now-playing row before `GetNowPlaying` reports `found = false` |
+| `PLAYLIST_SHARE_TTL_SECS` | `7776000` (90 days) | Default playlist share lifetime when `expires_in_secs = 0` |
+
+## 9. Data Model & Redis Keyspace
+
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000008_social.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -190,7 +229,11 @@ Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `
 | `refresh_tokens` | `id UUID` | Unique `token_hash`, index `user_id` | Rotating SHA-256 refresh tokens bound to device |
 | `sync_ops` | `server_seq BIGSERIAL` | Unique `(user_id, device_id, client_seq)`, index `(user_id, server_seq)` | Append-only E2EE op-log |
 | `sync_snapshots` | `(user_id, kind)` | Upsert per kind | Latest E2EE checkpoint / queue handoff blob |
-| `jam_rooms` | `id UUID` | Unique `invite_code` | Persistent Jam room metadata and JSONB playback/queue state |
+| `jam_rooms` | `id UUID` | Unique `invite_code`, partial public index on `is_public = TRUE` | Persistent Jam room metadata, `is_public` flag, and JSONB playback/queue state |
+| `social_privacy_settings` | `user_id UUID` | Partial index where `discoverable = TRUE` | Per-user privacy booleans, all default `FALSE` |
+| `friendships` | `(user_low, user_high)` | `CHECK (user_low < user_high)`, indexes on `user_high` and pending `requested_by` | Canonical friend requests and accepted friendships |
+| `social_now_playing` | `user_id UUID` | Index on `updated_at` | Latest track presence with read-time TTL |
+| `playlist_shares` | `token TEXT` | Indexes on `owner_user_id` and `expires_at` | Opaque encrypted playlist share payloads and expiry/revocation state |
 
 ### Redis Keyspace & Pub/Sub Channels
 
@@ -206,7 +249,7 @@ Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
 
-## 9. Observability & Telemetry (Default OFF)
+## 10. Observability & Telemetry (Default OFF)
 
 Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METRICS_ENABLED` (default mirrors `OTEL_ENABLED`):
 
@@ -220,7 +263,7 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 
-## 10. Deployment & Operations
+## 11. Deployment & Operations
 
 - **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`.
 - **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources).

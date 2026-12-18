@@ -11,8 +11,8 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam)
-      - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks)
+      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Social)
+      - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks, playlist shares)
     environment:
       KOPUZER_GRPC_ADDR: 0.0.0.0:50051
       KOPUZER_HTTP_ADDR: 0.0.0.0:8080
@@ -38,6 +38,9 @@ services:
       WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-localhost}
       WEBAUTHN_RP_ORIGIN: ${WEBAUTHN_RP_ORIGIN:-http://localhost:8080}
       WEBAUTHN_RP_NAME: ${WEBAUTHN_RP_NAME:-Kopuz}
+      # Social features
+      SOCIAL_NOW_PLAYING_TTL_SECS: ${SOCIAL_NOW_PLAYING_TTL_SECS:-600}
+      PLAYLIST_SHARE_TTL_SECS: ${PLAYLIST_SHARE_TTL_SECS:-7776000}
       # Telemetry (default OFF; enable with OTEL_ENABLED=true and `--profile telemetry`)
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}

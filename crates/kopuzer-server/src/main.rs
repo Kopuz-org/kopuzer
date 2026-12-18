@@ -5,6 +5,7 @@ use kopuzer_proto::FILE_DESCRIPTOR_SET;
 use kopuzer_proto::v1::auth_service_server::AuthServiceServer;
 use kopuzer_proto::v1::jam_service_server::JamServiceServer;
 use kopuzer_proto::v1::remote_control_service_server::RemoteControlServiceServer;
+use kopuzer_proto::v1::social_service_server::SocialServiceServer;
 use kopuzer_proto::v1::sync_service_server::SyncServiceServer;
 use tonic::transport::Server;
 
@@ -16,6 +17,7 @@ use kopuzer_server::grpc::AppState;
 use kopuzer_server::grpc::auth::AuthGrpc;
 use kopuzer_server::grpc::jam::JamGrpc;
 use kopuzer_server::grpc::remote::RemoteGrpc;
+use kopuzer_server::grpc::social::SocialGrpc;
 use kopuzer_server::grpc::sync::SyncGrpc;
 use kopuzer_server::redis_store::RedisStore;
 use kopuzer_server::telemetry::Metrics;
@@ -66,6 +68,9 @@ async fn main() -> Result<()> {
     health_reporter
         .set_serving::<JamServiceServer<JamGrpc>>()
         .await;
+    health_reporter
+        .set_serving::<SocialServiceServer<SocialGrpc>>()
+        .await;
 
     let reflection = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(FILE_DESCRIPTOR_SET)
@@ -82,6 +87,7 @@ async fn main() -> Result<()> {
             state.clone(),
         )))
         .add_service(JamServiceServer::new(JamGrpc::new(state.clone())))
+        .add_service(SocialServiceServer::new(SocialGrpc::new(state.clone())))
         .serve_with_shutdown(config.grpc_addr, shutdown_signal());
 
     let http_router = kopuzer_server::http::router(state);
