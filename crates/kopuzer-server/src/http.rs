@@ -1,8 +1,10 @@
 //! Lightweight Axum HTTP server for Kubernetes liveness/readiness probes
 //! (`/healthz`, `/readyz`), optional Prometheus metrics (`/metrics`),
-//! OAuth browser callback handoff pages (`/oauth/{provider}/callback`), and
-//! the static web player (`/`, `/app.js`, `/styles.css`) and management
-//! console (`/admin`, `/admin.js`, `/admin.css`).
+//! OAuth browser callback handoff pages (`/oauth/{provider}/callback`),
+//! public playlist share handoff pages (`/s/playlists/{token}`), public
+//! listening stats recap share pages (`/recap/{token}`), the versioned hosted
+//! music API (`/api/v1/hosted/...`), and the static web player (`/`, `/app.js`,
+//! `/styles.css`) and management console (`/admin`, `/admin.js`, `/admin.css`).
 
 use std::collections::HashMap;
 
@@ -13,6 +15,7 @@ use axum::routing::{get, post};
 use axum::{Form, Router};
 
 use crate::grpc::AppState;
+use crate::stats::{RecapSnapshot, render_recap_html, render_recap_svg};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
@@ -30,6 +33,9 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/oauth/{provider}/callback", get(oauth_callback_get))
         .route("/oauth/{provider}/callback", post(oauth_callback_post))
+        .route("/recap/{file}", get(recap_public))
+        .route("/s/playlists/{token}", get(playlist_share_page))
+        .merge(crate::hosted::router())
         .with_state(state);
     app.merge(web_assets_router(web_enabled))
 }
@@ -153,6 +159,65 @@ async fn metrics(State(state): State<AppState>) -> Response {
     }
 }
 
+/// Serves public recap shares at `/recap/{token}` (HTML) and
+/// `/recap/{token}.svg` (SVG card). Missing or expired tokens return 404.
+async fn recap_public(State(state): State<AppState>, Path(file): Path<String>) -> Response {
+    let (token, is_svg) = match file.strip_suffix(".svg") {
+        Some(token) => (token, true),
+        None => (file.as_str(), false),
+    };
+    if token.is_empty() || token.len() > 256 {
+        return recap_not_found();
+    }
+    let share = match state.db.get_active_recap_share(token).await {
+        Ok(Some(share)) => share,
+        Ok(None) => return recap_not_found(),
+        Err(error) => {
+            tracing::error!(%error, "failed to load recap share");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "recap unavailable").into_response();
+        }
+    };
+    let snapshot: RecapSnapshot = match serde_json::from_value(share.snapshot) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::error!(%error, token = %share.token, "invalid recap share snapshot");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "recap unavailable").into_response();
+        }
+    };
+    if is_svg {
+        recap_response(
+            "image/svg+xml; charset=utf-8",
+            "default-src 'none'",
+            render_recap_svg(&snapshot),
+        )
+    } else {
+        recap_response(
+            "text/html; charset=utf-8",
+            "default-src 'none'; style-src 'unsafe-inline'",
+            render_recap_html(&snapshot),
+        )
+    }
+}
+
+fn recap_response(content_type: &'static str, csp: &'static str, body: String) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(csp),
+    );
+    (StatusCode::OK, headers, body).into_response()
+}
+
+fn recap_not_found() -> Response {
+    (StatusCode::NOT_FOUND, "recap not found").into_response()
+}
+
 /// Deep-links OAuth callback parameters (`code`, `state`, `error`) back into
 /// the Kopuz desktop/mobile app (`kopuz://auth/callback?...`).
 async fn oauth_callback_get(
@@ -201,12 +266,351 @@ fn render_oauth_handoff(provider: &str, params: &HashMap<String, String>) -> Htm
     ))
 }
 
+/// Public handoff page for an opaque encrypted playlist share. The share
+/// title comes from the database and is HTML-escaped. Any URL fragment on this
+/// page (for example a client-side decryption key) is preserved and appended
+/// to the `kopuz://` deep link by the inline script without hitting the server.
+async fn playlist_share_page(State(state): State<AppState>, Path(token): Path<String>) -> Response {
+    let token = token.trim();
+    match state.db.get_active_playlist_share(token).await {
+        Ok(Some(share)) => {
+            Html(render_playlist_share_page(&share.title, &share.token)).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Html(render_playlist_share_missing())).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "failed to load playlist share");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(render_playlist_share_missing()),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_playlist_share_page(title: &str, token: &str) -> String {
+    let mut deep_link =
+        url::Url::parse("kopuz://playlist/share").expect("valid constant deep-link URL");
+    deep_link.query_pairs_mut().append_pair("token", token);
+    let href = escape_html(deep_link.as_str());
+    let title = escape_html(title);
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{title} - Kopuz Playlist</title>
+</head>
+<body style="font-family:sans-serif;background:#0e0e11;color:#f5f5f7;display:grid;place-items:center;min-height:100vh;margin:0">
+  <main style="max-width:32rem;padding:2rem;text-align:center">
+    <p style="color:#a1a1aa;margin:0 0 0.5rem">Shared Kopuz playlist</p>
+    <h1 style="margin:0 0 1.5rem">{title}</h1>
+    <p><a id="open-kopuz" href="{href}" style="color:#8b5cf6">Open in Kopuz</a></p>
+    <p style="color:#a1a1aa;font-size:0.9rem">The playlist payload is encrypted end to end. A decryption key in the link fragment stays on this device and is only passed to Kopuz.</p>
+  </main>
+  <script>
+    (function () {{
+      var link = document.getElementById("open-kopuz");
+      if (link && window.location.hash) {{
+        link.href = link.href.split("#")[0] + window.location.hash;
+      }}
+    }})();
+  </script>
+</body>
+</html>"##
+    )
+}
+
+fn render_playlist_share_missing() -> String {
+    r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Playlist Share Not Found - Kopuz</title>
+</head>
+<body style="font-family:sans-serif;background:#0e0e11;color:#f5f5f7;display:grid;place-items:center;min-height:100vh;margin:0">
+  <main style="max-width:32rem;padding:2rem;text-align:center">
+    <h1>Playlist share not found</h1>
+    <p style="color:#a1a1aa">This link may have been revoked or expired.</p>
+  </main>
+</body>
+</html>"#
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
+
     use axum::body::Body;
     use axum::http::Request;
+    use chrono::{DateTime, Duration, Utc};
+    use kopuzer_proto::v1::stats_service_server::StatsService;
+    use kopuzer_proto::v1::{
+        CreateRecapShareRequest, DeleteRecapShareRequest, ListenInput, RecordListensRequest,
+        UpdateStatsSettingsRequest,
+    };
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
     use tower::ServiceExt;
+
+    use crate::db::tests::{test_db, test_user};
+    use crate::db::{Database, NewRecapShare};
+    use crate::grpc::stats::StatsGrpc;
+    use crate::grpc::test_support::{authed_request, test_state};
+
+    async fn spawn_router(state: AppState) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    async fn enable_and_record(db: &Database, state: &AppState, grpc: &StatsGrpc, user: Uuid) {
+        grpc.update_settings(authed_request(
+            state,
+            user,
+            UpdateStatsSettingsRequest {
+                enabled: true,
+                purge_existing: false,
+            },
+        ))
+        .await
+        .unwrap();
+        let played = DateTime::parse_from_rfc3339("2026-05-10T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        grpc.record_listens(authed_request(
+            state,
+            user,
+            RecordListensRequest {
+                listens: vec![
+                    ListenInput {
+                        source: "spotify".into(),
+                        track_key: "track-1".into(),
+                        title: r#"<script>alert("title")</script>"#.into(),
+                        artist: r#"Artist & "Co""#.into(),
+                        album: "Album <One>".into(),
+                        duration_ms: 120_000,
+                        played_at_unix_ms: played.timestamp_millis(),
+                        recording_id: String::new(),
+                        isrc: String::new(),
+                        client_id: "c1".into(),
+                    },
+                    ListenInput {
+                        source: "spotify".into(),
+                        track_key: "track-2".into(),
+                        title: "<img src=x onerror=alert(1)>".into(),
+                        artist: "Artist & \"Co\"".into(),
+                        album: "Album <One>".into(),
+                        duration_ms: 60_000,
+                        played_at_unix_ms: played.timestamp_millis(),
+                        recording_id: String::new(),
+                        isrc: String::new(),
+                        client_id: "c2".into(),
+                    },
+                ],
+            },
+        ))
+        .await
+        .unwrap();
+        let _ = db;
+    }
+
+    #[tokio::test]
+    async fn public_recap_pages_render_escape_and_404_when_missing() {
+        let Some(db) = test_db().await else { return };
+        let email = format!("private-{}@test.invalid", Uuid::new_v4());
+        let user = db
+            .create_user_with_password(&email, "x", "")
+            .await
+            .unwrap()
+            .id;
+        let state = test_state(db.clone());
+        let grpc = StatsGrpc::new(state.clone());
+        enable_and_record(&db, &state, &grpc, user).await;
+
+        let share = grpc
+            .create_recap_share(authed_request(
+                &state,
+                user,
+                CreateRecapShareRequest {
+                    period: "month".into(),
+                    anchor: "2026-05".into(),
+                    utc_offset_minutes: 0,
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let addr = spawn_router(state.clone()).await;
+        let client = reqwest::Client::new();
+
+        let html = client
+            .get(format!("http://{addr}{}", share.url_path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(html.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            html.headers().get(reqwest::header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert!(
+            html.headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        let html_body = html.text().await.unwrap();
+        assert!(html_body.contains("<svg"));
+        assert!(html_body.contains("&lt;script&gt;alert(&quot;title&quot;)&lt;/script&gt;"));
+        assert!(html_body.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(html_body.contains("Artist &amp; &quot;Co&quot;"));
+        assert!(html_body.contains("Album &lt;One&gt;"));
+        assert!(!html_body.contains("<script>"));
+        assert!(!html_body.contains("<img"));
+        assert!(!html_body.contains(&email));
+        assert!(html_body.contains("Plays"));
+        assert!(html_body.contains("2026-05 recap"));
+
+        let svg = client
+            .get(format!("http://{addr}{}.svg", share.url_path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(svg.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            svg.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
+            "image/svg+xml; charset=utf-8"
+        );
+        assert_eq!(
+            svg.headers().get(reqwest::header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let svg_body = svg.text().await.unwrap();
+        assert!(svg_body.starts_with("<svg"));
+        assert!(svg_body.contains("&lt;script&gt;alert(&quot;title&quot;)&lt;/script&gt;"));
+        assert!(svg_body.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(!svg_body.contains("<script>"));
+        assert!(!svg_body.contains("<img"));
+        assert!(!svg_body.contains(&email));
+
+        let missing = client
+            .get(format!("http://{addr}/recap/does-not-exist"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        let missing_svg = client
+            .get(format!("http://{addr}/recap/does-not-exist.svg"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_svg.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Deleting the share removes public access.
+        grpc.delete_recap_share(authed_request(
+            &state,
+            user,
+            DeleteRecapShareRequest {
+                token: share.token.clone(),
+            },
+        ))
+        .await
+        .unwrap();
+        let deleted = client
+            .get(format!("http://{addr}{}", share.url_path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn expired_recap_share_returns_404() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let snapshot = RecapSnapshot {
+            period: "month".into(),
+            anchor: "2026-05".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let token = format!("expired-{}", Uuid::new_v4());
+        let snapshot_json = serde_json::to_value(&snapshot).unwrap();
+        db.create_recap_share(
+            &NewRecapShare {
+                user_id: user,
+                token: &token,
+                period: "month",
+                anchor: "2026-05",
+                utc_offset_minutes: 0,
+                snapshot: &snapshot_json,
+                expires_at: Utc::now() - Duration::seconds(5),
+            },
+            50,
+        )
+        .await
+        .unwrap();
+
+        let state = test_state(db);
+        let addr = spawn_router(state).await;
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/recap/{token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/recap/{token}.svg"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn html_escaping_neutralizes_markup() {
+        assert_eq!(
+            escape_html("Tom & Jerry <script>\"x\"</script> 'y'"),
+            "Tom &amp; Jerry &lt;script&gt;&quot;x&quot;&lt;/script&gt; &#39;y&#39;"
+        );
+    }
+
+    #[test]
+    fn playlist_share_page_escapes_title_and_preserves_fragment_client_side() {
+        let page = render_playlist_share_page("<b>My & Playlist</b>", "abc_DEF-123");
+        assert!(page.contains("&lt;b&gt;My &amp; Playlist&lt;/b&gt;"));
+        assert!(!page.contains("<b>My & Playlist</b>"));
+        assert!(page.contains("kopuz://playlist/share?token=abc_DEF-123"));
+        assert!(page.contains("window.location.hash"));
+    }
 
     async fn get(uri: &str) -> Response {
         web_assets_router(true)

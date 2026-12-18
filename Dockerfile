@@ -6,6 +6,7 @@ WORKDIR /app
 FROM chef AS planner
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
+COPY docs ./docs
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
@@ -20,6 +21,7 @@ RUN cargo chef cook --release --recipe-path recipe.json
 
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
+COPY docs ./docs
 
 RUN cargo build --release --bin kopuzer
 
@@ -28,6 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \
     curl \
+    ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home kopuzer
 

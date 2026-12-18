@@ -291,6 +291,7 @@ impl JamService for JamGrpc {
                 &invite_code,
                 &name,
                 policy as i16,
+                req.is_public,
                 &initial_state,
             )
             .await
@@ -819,6 +820,7 @@ fn room_row_to_proto(row: &JamRoomRow, members: Vec<JamMember>) -> JamRoom {
         playback: Some(stored_state_to_proto(playback)),
         members,
         created_at_unix_ms: row.created_at.timestamp_millis(),
+        is_public: row.is_public,
     }
 }
 
@@ -836,11 +838,35 @@ mod tests {
     use crate::auth::oauth::OAuthVerifier;
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
-        Config, JwtConfig, OAuthConfig, PasskeyConfig, RateLimitConfig, TelemetryConfig,
+        BackupConfig, Config, FamilyConfig, JwtConfig, LockerConfig, MetadataConfig, OAuthConfig,
+        PairingConfig, PasskeyConfig, RateLimitConfig, ScrobbleConfig, SelfHostConfig,
+        SocialConfig, StatsConfig, TelemetryConfig,
     };
     use crate::db::tests::{test_db, test_user};
+    use crate::locker::Locker;
     use crate::redis_store::RedisStore;
+    use crate::self_host::SelfHostLibrary;
     use crate::telemetry::Metrics;
+
+    #[test]
+    fn room_conversion_reports_public_flag() {
+        let row = JamRoomRow {
+            id: Uuid::new_v4(),
+            invite_code: "ABC234".into(),
+            name: "Room".into(),
+            host_user_id: Uuid::new_v4(),
+            policy: 1,
+            is_public: true,
+            state_json: serde_json::json!({}),
+            created_at: Utc::now(),
+        };
+        assert!(room_row_to_proto(&row, Vec::new()).is_public);
+        let private = JamRoomRow {
+            is_public: false,
+            ..row
+        };
+        assert!(!room_row_to_proto(&private, Vec::new()).is_public);
+    }
 
     async fn test_state() -> Option<AppState> {
         let db = test_db().await?;
@@ -873,6 +899,23 @@ mod tests {
             rate_limit,
             oauth: OAuthConfig::default(),
             passkey: passkey.clone(),
+            locker: LockerConfig::for_test(),
+            family: FamilyConfig::default(),
+            stats: StatsConfig {
+                recap_share_ttl_secs: 3600,
+            },
+            social: SocialConfig {
+                now_playing_ttl_secs: 600,
+                playlist_share_ttl_secs: 90 * 24 * 60 * 60,
+            },
+            pairing: PairingConfig {
+                ttl: Duration::from_secs(120),
+            },
+            backup: BackupConfig {
+                max_bytes: 64 * 1024 * 1024,
+                max_per_device: 5,
+                max_per_user: 20,
+            },
             telemetry: TelemetryConfig {
                 otel_enabled: false,
                 otlp_endpoint: String::new(),
@@ -882,14 +925,34 @@ mod tests {
             },
             web_player_enabled: true,
             web_player_allowed_origins: vec!["*".into()],
+            metadata: MetadataConfig {
+                enabled: false,
+                lrclib_base_url: "https://lrclib.net".into(),
+                coverart_base_url: "https://coverartarchive.org".into(),
+                musicbrainz_base_url: "https://musicbrainz.org".into(),
+                user_agent: "kopuzer-test".into(),
+                http_timeout: Duration::from_secs(10),
+                positive_ttl: Duration::from_secs(3600),
+                negative_ttl: Duration::from_secs(300),
+            },
+            self_host: SelfHostConfig::default(),
+            scrobble: ScrobbleConfig::default(),
         };
+        let library = Arc::new(SelfHostLibrary::from_config(&config.self_host).ok()?);
+        let metrics = Arc::new(Metrics::new().ok()?);
+        let locker = Locker::new(db.clone(), &config.locker, Arc::clone(&metrics)).ok()?;
+        let family =
+            crate::family::FamilyService::new(db.clone(), locker.clone(), config.family.clone());
         Some(AppState {
             config: Arc::new(config),
             db,
             redis,
             oauth: OAuthVerifier::new(OAuthConfig::default()).ok()?,
             passkeys: PasskeyService::new(&passkey).ok()?,
-            metrics: Arc::new(Metrics::new().ok()?),
+            locker,
+            family,
+            metrics,
+            library,
         })
     }
 
@@ -923,6 +986,7 @@ mod tests {
                 &code,
                 "Test Jam",
                 policy as i16,
+                false,
                 &StoredJamState::default(),
             )
             .await

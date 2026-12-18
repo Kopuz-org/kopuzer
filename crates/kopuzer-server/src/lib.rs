@@ -1,7 +1,14 @@
 pub mod auth;
 pub mod config;
 pub mod db;
+pub mod family;
 pub mod grpc;
+pub mod hosted;
 pub mod http;
+pub mod locker;
+pub mod pairing;
 pub mod redis_store;
+pub mod scrobble;
+pub mod self_host;
+pub mod stats;
 pub mod telemetry;
