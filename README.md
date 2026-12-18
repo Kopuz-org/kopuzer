@@ -21,6 +21,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural spec
 - **Encrypted Full Backups (`BackupService`):** E2EE full library database and settings backups restored on a new install, with a configurable size cap (`BACKUP_MAX_BYTES`) and per-device retention (`BACKUP_MAX_PER_DEVICE`) and a per-user cap (`BACKUP_MAX_PER_USER`).
 - **Anywhere Remote Control (`RemoteControlService`):** Bidirectional device tunnels + Redis Pub/Sub relay so devices can control each other across any network with E2EE payloads.
 - **Listen-Together Jam Rooms (`JamService`):** Short invite codes, server-authoritative clock sync (`JamClockPing`/`JamClockPong`), portable cross-backend track descriptors, collaborative or host-controlled playback policies, and optional public room discovery for authenticated users.
+- **Opt-in Listening Stats and Recaps (`StatsService`):** Off by default because sync is E2EE; when enabled, records validated and deduplicated listens, computes monthly/yearly totals and top artists/tracks/albums in the caller's UTC offset, and creates expiring public recap cards at `/recap/{token}` (HTML + inline SVG) and `/recap/{token}.svg`.
 - **Friends, Privacy & Sharing (`SocialService`):** Opt-in profile discovery and friend requests, friend-only now-playing presence with a configurable TTL, end-to-end encrypted playlist shares behind public `/s/playlists/{token}` handoff links, and public Jam room listing. Every privacy setting defaults to off.
 - **Self-Host Music Library (`LibraryService`):** Point `SELF_HOST_MUSIC_DIR` at a music folder on a NAS or home server and Kopuzer scans it (recursively, skipping hidden files and symlinks), reads tags via `lofty`, and streams tracks with byte-range support to every authenticated device. Optional startup and periodic rescans keep the index fresh; auth and sync stay shared with the rest of the instance.
 - **Opt-in Scrobble Relay (`ScrobbleService`):** Per-user opt-in queue that forwards plaintext listens to Last.fm and ListenBrainz from the hub with deduplication, masked credential storage, exponential retry backoff, and owner-only queue inspection and retry.
@@ -42,7 +43,7 @@ OTEL_ENABLED=true PROMETHEUS_METRICS_ENABLED=true docker compose --profile telem
 
 Endpoints:
 - gRPC: `localhost:50051`
-- HTTP health / OAuth callback / playlist shares: `http://localhost:8080/healthz`, `/readyz`, `/oauth/{provider}/callback`, `/s/playlists/{token}`
+- HTTP health / OAuth callback / playlist shares / public recaps: `http://localhost:8080/healthz`, `/readyz`, `/oauth/{provider}/callback`, `/s/playlists/{token}`, `/recap/{token}`, `/recap/{token}.svg`
 - Prometheus metrics (when enabled): `http://localhost:8080/metrics`
 - Grafana (with `--profile telemetry`): `http://localhost:3000` (`admin` / `admin`)
 

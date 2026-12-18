@@ -7,4 +7,5 @@ pub mod pairing;
 pub mod redis_store;
 pub mod scrobble;
 pub mod self_host;
+pub mod stats;
 pub mod telemetry;

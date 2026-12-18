@@ -399,7 +399,8 @@ mod tests {
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
         BackupConfig, Config, JwtConfig, OAuthConfig, PairingConfig, PasskeyConfig,
-        RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, TelemetryConfig,
+        RateLimitConfig, ScrobbleConfig, SelfHostConfig, SocialConfig, StatsConfig,
+        TelemetryConfig,
     };
     use crate::db::Database;
     use crate::grpc::AppState;
@@ -457,6 +458,9 @@ mod tests {
                 service_name: "kopuzer".into(),
                 prometheus_metrics_enabled: false,
                 json_logs: false,
+            },
+            stats: StatsConfig {
+                recap_share_ttl_secs: 3600,
             },
             self_host: SelfHostConfig {
                 music_dir: None,

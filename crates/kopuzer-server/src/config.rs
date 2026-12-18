@@ -19,6 +19,7 @@ pub struct Config {
     pub rate_limit: RateLimitConfig,
     pub oauth: OAuthConfig,
     pub passkey: PasskeyConfig,
+    pub stats: StatsConfig,
     pub social: SocialConfig,
     pub pairing: PairingConfig,
     pub backup: BackupConfig,
@@ -60,6 +61,13 @@ pub(crate) fn normalize_self_host_rescan_interval(raw: u64) -> u64 {
     } else {
         raw.max(MIN_SELF_HOST_RESCAN_INTERVAL_SECS)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct StatsConfig {
+    /// Lifetime of public recap share links, in seconds. Defaults to 30 days
+    /// and is clamped to at least 60 seconds.
+    pub recap_share_ttl_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +258,9 @@ impl Config {
                 rp_id: env_or("WEBAUTHN_RP_ID", "localhost"),
                 rp_origin: env_or("WEBAUTHN_RP_ORIGIN", "http://localhost:8080"),
                 rp_name: env_or("WEBAUTHN_RP_NAME", "Kopuz"),
+            },
+            stats: StatsConfig {
+                recap_share_ttl_secs: u64_env("RECAP_SHARE_TTL_SECS", 30 * 24 * 3600).max(60),
             },
             social: SocialConfig {
                 now_playing_ttl_secs: u64_env("SOCIAL_NOW_PLAYING_TTL_SECS", 600),
