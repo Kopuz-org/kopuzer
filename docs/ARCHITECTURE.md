@@ -4,16 +4,17 @@ This document specifies the system architecture, wire contracts, security bounda
 
 ## 1. System Overview & Goals
 
-Kopuzer provides three capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
+Kopuzer provides four capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
 
 1. **End-to-End Encrypted State Sync (`SyncService`):** Lossless synchronization of listening logs, favorites, playlists, playlist folders, settings, and queue handoff snapshots across desktop and mobile devices, even when devices are never online simultaneously.
 2. **Anywhere Remote Control (`RemoteControlService`):** Encrypted bidirectional command relay between a user's online Kopuz daemons over any network (Wi-Fi or cellular) without NAT traversal or port forwarding.
 3. **Listen-Together Jam Rooms (`JamService`):** Real-time shared listening rooms with server-authoritative playback clocks and portable cross-backend track descriptors.
+4. **Opt-in Scrobble Relay (`ScrobbleService`):** Optional server-side forwarding of plaintext listens to Last.fm and ListenBrainz with queued retries, so offline devices do not lose scrobbles and service tokens live in one place.
 
 ### Design Principles
 
 - **Stateless application replicas:** All durable state lives in PostgreSQL; all ephemeral challenges, IP rate limits, presence TTLs, and cross-replica fanout live in Redis. Any number of `kopuzer` pods can run behind a gRPC load balancer.
-- **Zero-knowledge sync and remote control:** Sync operations, snapshots, playback state summaries, and remote control commands are opaque AEAD ciphertexts (`ciphertext`, `nonce`, `key_version`). The server never sees plaintext playlists, listening history, or track titles outside explicit Jam rooms.
+- **Zero-knowledge sync and remote control:** Sync operations, snapshots, playback state summaries, and remote control commands are opaque AEAD ciphertexts (`ciphertext`, `nonce`, `key_version`). The server never sees plaintext playlists, listening history, or track titles outside explicit Jam rooms and users who opt in to the scrobble relay.
 - **Opt-in observability:** OpenTelemetry OTLP exporting and Prometheus metrics are disabled by default (`OTEL_ENABLED=false`, `PROMETHEUS_METRICS_ENABLED=false`) so minimal self-hosted deployments incur zero telemetry overhead.
 
 ## 2. High-Level Topology
@@ -45,7 +46,7 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `ScrobbleService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
 | `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
@@ -59,6 +60,7 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `SyncService` | `PushOps`, `PullOps`, `PutSnapshot`, `GetSnapshot`, `WatchOps` | Server stream (`WatchOps`) | Bearer JWT |
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
 | `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
+| `ScrobbleService` | `GetSettings`, `UpdateSettings`, `SubmitScrobbles`, `ListScrobbleQueue`, `RetryScrobbles` | Unary | Bearer JWT |
 
 ## 4. Authentication & Security Architecture
 
@@ -177,9 +179,34 @@ The portable profile (sources without credentials, themes, layout, playback and 
 
 Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `album`, `duration_ms`, and optional `source_hints` (e.g. `ytmusic`, `spotify`). Each participant's Kopuz daemon resolves tracks against its own active source (Jellyfin, Navidrome, YouTube Music, Spotify, or local files).
 
-## 8. Data Model & Redis Keyspace
+## 8. Opt-in Scrobble Relay (`ScrobbleService`)
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql`)
+Devices can submit listens to the hub once and let the server forward them to Last.fm and ListenBrainz with retries. This is opt-in per user and is the one place where listen metadata is stored in plaintext.
+
+### Plaintext Security Note
+
+- E2EE sync stays end-to-end encrypted. Only users who explicitly enable the scrobble relay submit plaintext `artist`, `track`, `album`, `album_artist`, `played_at_unix_ms`, `duration_ms`, `musicbrainz_recording_id`, and `isrc` values through `SubmitScrobbles`.
+- Last.fm session keys and ListenBrainz tokens are stored server-side in `scrobble_settings` so devices do not each need a copy. `GetSettings` returns only booleans (`has_lastfm_session_key`, `has_listenbrainz_token`) and never echoes the raw secrets.
+- Defaults are fully off: `enabled = false`, both services disabled, and no credentials. `UpdateSettings` validates that enabling the relay requires at least one enabled service with a stored credential, that enabling Last.fm requires a session key plus non-empty username, and that enabling ListenBrainz requires a token. Empty incoming secrets preserve stored values unless the matching `clear_*` flag is set. Inputs are trimmed and length-capped.
+
+### RPC Behavior
+
+- `SubmitScrobbles` requires the relay to be enabled with at least one configured service (`FAILED_PRECONDITION` otherwise), accepts at most 500 records per request, and validates non-empty artist/track, sane field lengths, `duration_ms > 0`, `played_at_unix_ms > 0`, and at most 10 minutes of clock skew into the future. Each record is queued once per currently enabled service with status `pending`; rows with a non-empty `client_id` deduplicate per `(user_id, service, client_id)` and rows without one are always inserted. Responses report `queued_count` and `deduplicated_count`.
+- `ListScrobbleQueue` is owner-only, supports an optional `pending` / `sent` / `failed` status filter, returns newest first, and defaults to 100 rows with a maximum of 500.
+- `RetryScrobbles` is owner-only and requeues the specified failed rows (or all failed rows for the caller when `ids` is empty) with `attempts = 0`, `last_error = ''`, and `next_attempt_at = NOW()`.
+
+### Background Worker & Retry Policy
+
+A background task spawned at server startup drains due rows when `SCROBBLE_RELAY_ENABLED=true`. `claim_due_scrobbles` claims rows in a transaction using `FOR UPDATE SKIP LOCKED`, ordered by `next_attempt_at`, and increments `attempts` when claimed. Upstream calls only happen for users whose relay and matching service are still enabled.
+
+- **Last.fm:** POSTs `track.scrobble` form data to `LASTFM_BASE_URL` (default `https://ws.audioscrobbler.com/2.0/`) with `api_key`, `sk`, `artist`, `track`, optional `album`, `albumArtist`, and `mbid`, `timestamp` in seconds, and `format=json`. `api_sig` is the MD5 of sorted parameter `name + value` pairs (excluding `format` and `callback`) followed by `LASTFM_API_SECRET`. HTTP 200 JSON responses with an `error` field/code are treated as failures.
+- **ListenBrainz:** POSTs JSON `listen_type: "import"` to `LISTENBRAINZ_BASE_URL` (default `https://api.listenbrainz.org/1/submit-listens`; a base URL without the path gets `/1/submit-listens` appended) with `Authorization: Token <token>`. Non-2xx responses fail with status and body snippet; 429 honors `Retry-After` seconds when present.
+- **Backoff:** exponential delay starting at `SCROBBLE_RETRY_BASE_SECS` (default 30) for attempt 1, doubling per attempt, capped at `SCROBBLE_RETRY_MAX_SECS` (default 6 hours). After `SCROBBLE_MAX_ATTEMPTS` (default 8) the row becomes `failed`. Delivery failures set `last_error` and keep status `pending` until the next attempt; disabled settings or disabled services fail the row immediately. Worker interval is `SCROBBLE_WORKER_INTERVAL_SECS` (default 15) and batch size is `SCROBBLE_BATCH_SIZE` (default 50).
+- **Configuration:** `LASTFM_API_KEY` and `LASTFM_API_SECRET` supply the hub's Last.fm application credentials. `LASTFM_BASE_URL` and `LISTENBRAINZ_BASE_URL` can point at test doubles.
+
+## 9. Data Model & Redis Keyspace
+
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql`, `migrations/20261218000006_scrobble_relay.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -191,6 +218,8 @@ Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `
 | `sync_ops` | `server_seq BIGSERIAL` | Unique `(user_id, device_id, client_seq)`, index `(user_id, server_seq)` | Append-only E2EE op-log |
 | `sync_snapshots` | `(user_id, kind)` | Upsert per kind | Latest E2EE checkpoint / queue handoff blob |
 | `jam_rooms` | `id UUID` | Unique `invite_code` | Persistent Jam room metadata and JSONB playback/queue state |
+| `scrobble_settings` | `user_id UUID` | Defaults all off | Opt-in relay flags, usernames, and server-side Last.fm session key / ListenBrainz token |
+| `scrobble_queue` | `id UUID` | Partial unique `(user_id, service, client_id)` where `client_id <> ''`; indexes `(status, next_attempt_at)` and `(user_id, created_at DESC)` | Plaintext listen queue per service with attempts, `last_error`, and retry schedule |
 
 ### Redis Keyspace & Pub/Sub Channels
 
@@ -206,7 +235,7 @@ Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
 
-## 9. Observability & Telemetry (Default OFF)
+## 10. Observability & Telemetry (Default OFF)
 
 Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METRICS_ENABLED` (default mirrors `OTEL_ENABLED`):
 
@@ -220,7 +249,7 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 
-## 10. Deployment & Operations
+## 11. Deployment & Operations
 
 - **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`.
 - **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources).
