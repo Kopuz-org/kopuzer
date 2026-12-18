@@ -58,7 +58,7 @@ Kopuzer exposes two listeners:
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
 | `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC + HTTP/1.1 gRPC-web | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LockerService`, `FamilyService`, `MetadataService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1`, and gRPC-web browser access |
-| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page), public `/recap/{token}` and `/recap/{token}.svg` share cards, and the web player static assets (`/`, `/app.js`, `/styles.css`, `/favicon.ico`) |
+| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page), public `/recap/{token}` and `/recap/{token}.svg` share cards, `/api/v1/hosted/...` (JSON/HTTP music hosting API), and the web player static assets (`/`, `/app.js`, `/styles.css`, `/favicon.ico`) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
 
@@ -279,6 +279,26 @@ Configuration is validated at startup: `s3` requires endpoint, bucket, access ke
 - `ListTracks` returns tracks newest first with a deterministic `(created_at DESC, id DESC)` order. `limit` defaults to `100` and is capped at `500`; `page_token` is an opaque base64 keyset cursor encoding the last track's timestamp and ID. Invalid tokens return `INVALID_ARGUMENT`.
 - `StreamTrack` serves `STREAM_QUALITY_UNSPECIFIED` and `STREAM_QUALITY_ORIGINAL` as the stored bytes with `transcoded = false`. The Opus and AAC qualities are transcoded on demand and served with `transcoded = true`, the output `content_type`, and the transcoded `total_size`.
 - Byte ranges are supported via `offset` and `length` (`length = 0` streams to the end). `offset > size` returns `OUT_OF_RANGE`, while `offset == size` yields an empty stream. For transcoded qualities the range applies to the transcoded bytes. Chunks are emitted at most 64 KiB each with `content_type`, absolute `offset`, and `total_size`.
+
+### Hosted Music HTTP API (`/api/v1/hosted`)
+
+The Axum HTTP server exposes a versioned JSON/HTTP interface over the same `Locker` used by the gRPC `LockerService`. It complements gRPC for browser and media-player clients, including the Kopuz web player, and uses snake_case JSON fields matching the protobuf contract.
+
+| Method | Path | Auth | Purpose |
+| ------ | ---- | ---- | ------- |
+| `GET` | `/api/v1/hosted` | Public | API name, version, capabilities, endpoints, and auth notes |
+| `GET` | `/api/v1/hosted/openapi.yaml` | Public | Embedded OpenAPI 3.0.3 document (`docs/openapi/hosted.yaml`) |
+| `POST` | `/api/v1/hosted/tracks` | Bearer JWT | Raw-body streaming upload (`201 Created`, `Location` header, `LockerTrack` JSON) |
+| `GET` | `/api/v1/hosted/tracks` | Bearer JWT | Paginated list (`limit`, `page_token`) returning `tracks` and `next_page_token` |
+| `GET` | `/api/v1/hosted/tracks/{id}` | Bearer JWT | Track metadata (`404` when missing or owned by another user) |
+| `DELETE` | `/api/v1/hosted/tracks/{id}` | Bearer JWT | Delete a track (`204 No Content`, or `404`) |
+| `GET` / `HEAD` | `/api/v1/hosted/tracks/{id}/stream` | Bearer JWT or a signed URL (`uid`, `exp`, `sig`) | Full (`200`) or single byte-range (`206`) streaming; `HEAD` returns headers only |
+| `POST` | `/api/v1/hosted/tracks/{id}/stream-url` | Bearer JWT | Mint a signed stream URL for one track (`?ttl_secs=`, default 3600, max 21600). The HMAC-SHA256 signature, keyed with `JWT_SECRET`, covers user, track and expiry. Full access tokens are never accepted in the query string, since URLs leak into history and proxy logs |
+| `GET` | `/api/v1/hosted/usage` | Bearer JWT | `used_bytes`, `quota_bytes`, and `track_count` |
+
+- **Uploads:** The request body is the raw audio stream mapped into `UploadTrackMeta` from `X-Track-Filename` (default `upload`), `X-Track-Title`, `X-Track-Artist`, `X-Track-Album`, `X-Track-Number`, `X-Track-Explicit`, `Content-Type`, and optional `X-Track-Sha256`. The Axum default body limit is disabled on this route so `LOCKER_MAX_TRACK_BYTES` and the per-user quota apply.
+- **Streaming:** Supports one `Range: bytes=start-end`, `bytes=start-`, or `bytes=-suffix` header. Responses include `Accept-Ranges: bytes`, `Content-Type` from the stored track, and exact `Content-Length`; ranged responses add `Content-Range`. Unsatisfiable or malformed ranges (including multi-range headers) return `416 Range Not Satisfiable` with `Content-Range: bytes */<size>`. The stream maps locker `TrackChunk` data directly to the response body without buffering the full track.
+- **Errors:** All errors use `{"error": {"code": "<snake_case>", "message": "<human message>"}}` with gRPC status mapping (`INVALID_ARGUMENT` 400, `UNAUTHENTICATED` 401, `PERMISSION_DENIED` 403, `NOT_FOUND` 404, `FAILED_PRECONDITION` 412, `OUT_OF_RANGE` 416, `RESOURCE_EXHAUSTED` 429, `UNIMPLEMENTED` 501, `UNAVAILABLE` 503, `ABORTED` 409, default 500 with a generic message). Internal error details are logged rather than returned to clients.
 
 ### Server-Side Transcoding and Local Cache
 

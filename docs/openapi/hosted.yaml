@@ -1,0 +1,767 @@
+openapi: 3.0.3
+info:
+  title: Kopuzer Hosted Music API
+  version: 0.1.0
+  description: |
+    Versioned JSON/HTTP interface for hosting music from a user's private
+    Kopuzer music locker. It complements the gRPC `LockerService` and is
+    suitable for browser-based clients such as the Kopuz web player.
+
+    All JSON representations use snake_case field names matching the
+    protobuf contract. Uploads stream the raw audio bytes as the request body
+    while metadata is carried in `X-Track-*` headers. Streaming supports a
+    single HTTP `Range` header. Media players that cannot set an
+    `Authorization` header use a signed, expiring stream URL minted by
+    `POST /api/v1/hosted/tracks/{id}/stream-url`; a full access token is
+    never accepted in the query string.
+
+    Every error response uses the same JSON envelope:
+    `{"error": {"code": "<snake_case>", "message": "<human message>"}}`.
+servers:
+  - url: /
+    description: Same origin as the Kopuzer HTTP server (default port 8080)
+tags:
+  - name: metadata
+    description: Public API discovery documents
+  - name: tracks
+    description: Upload, list, fetch, delete, and stream hosted tracks
+  - name: usage
+    description: Quota and storage accounting
+paths:
+  /api/v1/hosted:
+    get:
+      tags: [metadata]
+      operationId: getHostedApiMetadata
+      summary: Describe the hosted music API
+      description: Public metadata document with the API name, version, capabilities, endpoint list, and authentication notes.
+      security: []
+      responses:
+        '200':
+          description: API metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiMetadata'
+              example:
+                name: kopuzer-hosted-music
+                version: 0.1.0
+                api_version: v1
+                authentication:
+                  required: false
+                  notes: This metadata document is public. Track endpoints require a Bearer token.
+                capabilities: [upload, list, get, delete, range_streaming, usage]
+                endpoints:
+                  - method: GET
+                    path: /api/v1/hosted
+                    auth: false
+                    description: API metadata
+  /api/v1/hosted/openapi.yaml:
+    get:
+      tags: [metadata]
+      operationId: getHostedOpenApi
+      summary: Fetch this OpenAPI document
+      description: Publicly serves the embedded OpenAPI 3.0.3 YAML document.
+      security: []
+      responses:
+        '200':
+          description: OpenAPI document
+          content:
+            application/yaml:
+              schema:
+                type: string
+  /api/v1/hosted/tracks:
+    get:
+      tags: [tracks]
+      operationId: listHostedTracks
+      summary: List tracks in the caller's locker
+      description: |
+        Returns tracks newest first using keyset pagination. `limit` defaults
+        to 100 and is capped at 500 by the server. Pass the returned
+        `next_page_token` as `page_token` to fetch the next page.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/PageToken'
+      responses:
+        '200':
+          description: A page of tracks
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackList'
+              example:
+                tracks:
+                  - id: 3f1c9c1a-6f31-4f0a-9e4e-1f6b2e7c9d10
+                    filename: song.flac
+                    title: Song
+                    artist: Artist
+                    album: Album
+                    content_type: audio/flac
+                    size_bytes: 42
+                    sha256: 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae
+                    track_number: 1
+                    explicit: false
+                    created_at_unix_ms: 1700000000000
+                next_page_token: ''
+        '400':
+          $ref: '#/components/responses/InvalidArgument'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      tags: [tracks]
+      operationId: uploadHostedTrack
+      summary: Upload a track as a raw audio request body
+      description: |
+        Streams the raw request body into the locker. The default Axum body
+        limit is disabled on this route; `LOCKER_MAX_TRACK_BYTES` and the
+        per-user `LOCKER_QUOTA_BYTES` quota apply instead.
+
+        `X-Track-Filename` defaults to `upload` when omitted or empty.
+        `Content-Type` should be an `audio/*` media type; when omitted it is
+        inferred from the filename extension. If `Content-Length` is sent it
+        is validated against the received byte count. `X-Track-Sha256`, when
+        present, must be a 64-character hex SHA-256 digest of the uploaded
+        bytes.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TrackFilename'
+        - $ref: '#/components/parameters/TrackTitle'
+        - $ref: '#/components/parameters/TrackArtist'
+        - $ref: '#/components/parameters/TrackAlbum'
+        - $ref: '#/components/parameters/TrackNumber'
+        - $ref: '#/components/parameters/TrackExplicit'
+        - $ref: '#/components/parameters/TrackSha256'
+      requestBody:
+        required: true
+        description: Raw audio file bytes. Set the HTTP `Content-Type` header to the audio media type, for example `audio/flac` or `audio/mpeg`.
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '201':
+          description: Track created
+          headers:
+            Location:
+              description: Canonical path of the created track.
+              schema:
+                type: string
+              example: /api/v1/hosted/tracks/3f1c9c1a-6f31-4f0a-9e4e-1f6b2e7c9d10
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Track'
+              example:
+                id: 3f1c9c1a-6f31-4f0a-9e4e-1f6b2e7c9d10
+                filename: song.flac
+                title: Song
+                artist: Artist
+                album: Album
+                content_type: audio/flac
+                size_bytes: 42
+                sha256: 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae
+                track_number: 1
+                explicit: false
+                created_at_unix_ms: 1700000000000
+        '400':
+          $ref: '#/components/responses/InvalidArgument'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '429':
+          $ref: '#/components/responses/ResourceExhausted'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/hosted/tracks/{id}:
+    get:
+      tags: [tracks]
+      operationId: getHostedTrack
+      summary: Fetch track metadata
+      description: Returns metadata for a track owned by the authenticated user. Foreign tracks are reported as not found.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TrackId'
+      responses:
+        '200':
+          description: Track metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Track'
+        '400':
+          $ref: '#/components/responses/InvalidArgument'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags: [tracks]
+      operationId: deleteHostedTrack
+      summary: Delete a track
+      description: Deletes the track and releases its blob reference when no other track references the same content hash.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TrackId'
+      responses:
+        '204':
+          description: Track deleted
+        '400':
+          $ref: '#/components/responses/InvalidArgument'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/hosted/tracks/{id}/stream:
+    get:
+      tags: [tracks]
+      operationId: streamHostedTrack
+      summary: Stream track audio
+      description: |
+        Streams the original stored audio bytes without buffering the full
+        track. Without a `Range` header the response is `200 OK` with the
+        complete body. With a single byte range the response is
+        `206 Partial Content` with `Content-Range`, `Content-Length`, and
+        `Accept-Ranges: bytes`.
+
+        Supported range forms are `bytes=start-end`, `bytes=start-`, and
+        `bytes=-suffix`. Multiple ranges in one header are not supported and
+        return `416`. Invalid, unsatisfiable, or out-of-range requests return
+        `416 Range Not Satisfiable` with `Content-Range: bytes */<size>` and
+        a JSON error envelope.
+
+        Media players that cannot set an `Authorization` header use the signed
+        URL from `POST /api/v1/hosted/tracks/{id}/stream-url` (`uid`, `exp`,
+        `sig` query parameters). The signature covers the user, the track and
+        the expiry. If an `Authorization` header is present it takes
+        precedence over the query parameters.
+      security:
+        - bearerAuth: []
+        - signedStreamUrl: []
+      parameters:
+        - $ref: '#/components/parameters/TrackId'
+        - $ref: '#/components/parameters/RangeHeader'
+        - $ref: '#/components/parameters/StreamUserId'
+        - $ref: '#/components/parameters/StreamExpires'
+        - $ref: '#/components/parameters/StreamSignature'
+      responses:
+        '200':
+          description: Full track body
+          headers:
+            Content-Type:
+              description: Stored audio media type.
+              schema:
+                type: string
+              example: audio/flac
+            Content-Length:
+              description: Total track size in bytes.
+              schema:
+                type: integer
+                format: int64
+            Accept-Ranges:
+              description: Always `bytes`.
+              schema:
+                type: string
+              example: bytes
+          content:
+            audio/*:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Partial track body
+          headers:
+            Content-Type:
+              description: Stored audio media type.
+              schema:
+                type: string
+              example: audio/flac
+            Content-Length:
+              description: Number of bytes in the selected range.
+              schema:
+                type: integer
+                format: int64
+              example: 10
+            Content-Range:
+              description: Inclusive byte range and total track size.
+              schema:
+                type: string
+              example: bytes 10-19/42
+            Accept-Ranges:
+              description: Always `bytes`.
+              schema:
+                type: string
+              example: bytes
+          content:
+            audio/*:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/InvalidArgument'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '416':
+          $ref: '#/components/responses/RangeNotSatisfiable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    head:
+      tags: [tracks]
+      operationId: headHostedTrackStream
+      summary: Check track stream headers
+      description: |
+        Same authentication, ownership checks, and `Range` handling as `GET`,
+        returning status and headers only with an empty body. Successful
+        responses include `Content-Type`, `Content-Length`, `Accept-Ranges`,
+        and, for range requests, `Content-Range`.
+      security:
+        - bearerAuth: []
+        - signedStreamUrl: []
+      parameters:
+        - $ref: '#/components/parameters/TrackId'
+        - $ref: '#/components/parameters/RangeHeader'
+        - $ref: '#/components/parameters/StreamUserId'
+        - $ref: '#/components/parameters/StreamExpires'
+        - $ref: '#/components/parameters/StreamSignature'
+      responses:
+        '200':
+          description: Full track headers
+          headers:
+            Content-Type:
+              schema:
+                type: string
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+            Accept-Ranges:
+              schema:
+                type: string
+                example: bytes
+        '206':
+          description: Partial track headers
+          headers:
+            Content-Range:
+              schema:
+                type: string
+                example: bytes 10-19/42
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+        '400':
+          $ref: '#/components/responses/InvalidArgument'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '416':
+          $ref: '#/components/responses/RangeNotSatisfiable'
+  /api/v1/hosted/tracks/{id}/stream-url:
+    post:
+      operationId: createStreamUrl
+      summary: Mint a signed stream URL
+      description: |
+        Returns a URL for `GET`/`HEAD` on the stream endpoint that needs no
+        `Authorization` header. It works only for this track and this user
+        and expires after `ttl_secs` (default 3600, at most 21600).
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TrackId'
+        - name: ttl_secs
+          in: query
+          required: false
+          description: Lifetime in seconds, 1 to 21600. Defaults to 3600.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 21600
+      responses:
+        '200':
+          description: Signed stream URL
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url, expires_at_unix_ms]
+                properties:
+                  url:
+                    type: string
+                    example: /api/v1/hosted/tracks/6f1c.../stream?uid=...&exp=1767225600&sig=...
+                  expires_at_unix_ms:
+                    type: integer
+                    format: int64
+        '400':
+          $ref: '#/components/responses/InvalidArgument'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/hosted/usage:
+    get:
+      tags: [usage]
+      operationId: getHostedUsage
+      summary: Get locker usage
+      description: Returns the caller's used bytes, configured quota, and track count.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Locker usage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Usage'
+              example:
+                used_bytes: 42
+                quota_bytes: 10737418240
+                track_count: 1
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 'Access token minted by Kopuzer authentication, sent as `Authorization: Bearer <access_token>`.'
+    signedStreamUrl:
+      type: apiKey
+      in: query
+      name: sig
+      description: HMAC signature from `POST /api/v1/hosted/tracks/{id}/stream-url`, sent together with `uid` and `exp`. Valid only for that track and user until `exp`.
+  parameters:
+    TrackId:
+      name: id
+      in: path
+      required: true
+      description: Track UUID returned by upload or list.
+      schema:
+        type: string
+        format: uuid
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of tracks to return. Defaults to 100; values above 500 are capped at 500.
+      schema:
+        type: integer
+        format: int32
+        minimum: 0
+        maximum: 500
+    PageToken:
+      name: page_token
+      in: query
+      required: false
+      description: Opaque keyset pagination cursor from a previous list response's `next_page_token`.
+      schema:
+        type: string
+    StreamUserId:
+      name: uid
+      in: query
+      required: false
+      description: User id from a signed stream URL.
+      schema:
+        type: string
+        format: uuid
+    StreamExpires:
+      name: exp
+      in: query
+      required: false
+      description: Expiry of a signed stream URL, Unix seconds.
+      schema:
+        type: integer
+        format: int64
+    StreamSignature:
+      name: sig
+      in: query
+      required: false
+      description: Signature of a signed stream URL (base64url).
+      schema:
+        type: string
+    RangeHeader:
+      name: Range
+      in: header
+      required: false
+      description: Single byte range using `bytes=start-end`, `bytes=start-`, or `bytes=-suffix`.
+      schema:
+        type: string
+      example: bytes=0-65535
+    TrackFilename:
+      name: X-Track-Filename
+      in: header
+      required: false
+      description: Original filename. Defaults to `upload` when omitted or empty. The filename extension is used to infer the audio type when Content-Type is absent.
+      schema:
+        type: string
+      example: song.flac
+    TrackTitle:
+      name: X-Track-Title
+      in: header
+      required: false
+      description: Track title. Empty values default to the filename stem.
+      schema:
+        type: string
+      example: Song
+    TrackArtist:
+      name: X-Track-Artist
+      in: header
+      required: false
+      description: Track artist.
+      schema:
+        type: string
+      example: Artist
+    TrackAlbum:
+      name: X-Track-Album
+      in: header
+      required: false
+      description: Track album.
+      schema:
+        type: string
+      example: Album
+    TrackNumber:
+      name: X-Track-Number
+      in: header
+      required: false
+      description: Non-negative track number within the album.
+      schema:
+        type: integer
+        format: int32
+        minimum: 0
+      example: 1
+    TrackExplicit:
+      name: X-Track-Explicit
+      in: header
+      required: false
+      description: Explicit content flag (`true`, `false`, `1`, `0`, `yes`, `no`, `on`, or `off`).
+      schema:
+        type: boolean
+        default: false
+      example: false
+    TrackSha256:
+      name: X-Track-Sha256
+      in: header
+      required: false
+      description: Optional expected SHA-256 hex digest of the uploaded bytes. Mismatches return `400 invalid_argument`.
+      schema:
+        type: string
+        pattern: '^[0-9a-fA-F]{64}$'
+  responses:
+    InvalidArgument:
+      description: Invalid request metadata, path parameter, query parameter, or payload validation error.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: invalid_argument
+              message: invalid track_id
+    Unauthenticated:
+      description: Missing, invalid, or expired access token.
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+          example: Bearer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: unauthenticated
+              message: invalid or expired access token
+    NotFound:
+      description: Track does not exist or belongs to another user.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: not_found
+              message: track not found
+    RangeNotSatisfiable:
+      description: The requested Range header is malformed, uses multiple ranges, or falls outside the track.
+      headers:
+        Content-Range:
+          description: Total track size in bytes.
+          schema:
+            type: string
+          example: bytes */42
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: out_of_range
+              message: requested range is not satisfiable
+    ResourceExhausted:
+      description: Track exceeds the configured maximum size or the user's locker quota is exhausted.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: resource_exhausted
+              message: music locker quota exceeded
+    InternalError:
+      description: Internal server error. Details are logged server-side and not leaked to clients.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: internal
+              message: internal server error
+  schemas:
+    ApiMetadata:
+      type: object
+      required: [name, version, endpoints, authentication]
+      properties:
+        name:
+          type: string
+          example: kopuzer-hosted-music
+        version:
+          type: string
+          example: 0.1.0
+        api_version:
+          type: string
+          example: v1
+        description:
+          type: string
+        authentication:
+          type: object
+          properties:
+            required:
+              type: boolean
+              description: Whether this metadata endpoint itself requires authentication.
+            notes:
+              type: string
+            schemes:
+              type: array
+              items:
+                type: string
+        capabilities:
+          type: array
+          items:
+            type: string
+        endpoints:
+          type: array
+          items:
+            type: object
+            properties:
+              method:
+                type: string
+              path:
+                type: string
+              auth:
+                type: boolean
+              auth_query_token:
+                type: boolean
+              description:
+                type: string
+        openapi:
+          type: string
+    Track:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - filename
+        - title
+        - artist
+        - album
+        - content_type
+        - size_bytes
+        - sha256
+        - track_number
+        - explicit
+        - created_at_unix_ms
+      properties:
+        id:
+          type: string
+          format: uuid
+        filename:
+          type: string
+        title:
+          type: string
+        artist:
+          type: string
+        album:
+          type: string
+        content_type:
+          type: string
+          example: audio/flac
+        size_bytes:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+          description: SHA-256 hex digest of the stored audio bytes.
+        track_number:
+          type: integer
+          format: int32
+        explicit:
+          type: boolean
+        created_at_unix_ms:
+          type: integer
+          format: int64
+    TrackList:
+      type: object
+      required: [tracks, next_page_token]
+      properties:
+        tracks:
+          type: array
+          items:
+            $ref: '#/components/schemas/Track'
+        next_page_token:
+          type: string
+          description: Empty when there are no more tracks.
+    Usage:
+      type: object
+      required: [used_bytes, quota_bytes, track_count]
+      properties:
+        used_bytes:
+          type: integer
+          format: int64
+        quota_bytes:
+          type: integer
+          format: int64
+        track_count:
+          type: integer
+          format: int64
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Stable snake_case error code, for example invalid_argument, unauthenticated, not_found, out_of_range, resource_exhausted.
+            message:
+              type: string
+              description: Human-readable error message.

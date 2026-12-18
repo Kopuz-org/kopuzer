@@ -53,3 +53,6 @@ opentelemetry-otlp = { workspace = true }
 prometheus = { workspace = true }
 url = { workspace = true }
 lofty = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }

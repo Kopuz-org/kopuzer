@@ -6,6 +6,7 @@ WORKDIR /app
 FROM chef AS planner
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
+COPY docs ./docs
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
@@ -20,6 +21,7 @@ RUN cargo chef cook --release --recipe-path recipe.json
 
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
+COPY docs ./docs
 
 RUN cargo build --release --bin kopuzer
 

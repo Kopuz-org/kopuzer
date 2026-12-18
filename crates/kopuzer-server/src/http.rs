@@ -2,8 +2,9 @@
 //! (`/healthz`, `/readyz`), optional Prometheus metrics (`/metrics`),
 //! OAuth browser callback handoff pages (`/oauth/{provider}/callback`),
 //! public playlist share handoff pages (`/s/playlists/{token}`), public
-//! listening stats recap share pages (`/recap/{token}`), and the static web
-//! player (`/`, `/app.js`, `/styles.css`).
+//! listening stats recap share pages (`/recap/{token}`), the versioned hosted
+//! music API (`/api/v1/hosted/...`), and the static web player (`/`, `/app.js`,
+//! `/styles.css`).
 
 use std::collections::HashMap;
 
@@ -31,6 +32,7 @@ pub fn router(state: AppState) -> Router {
         .route("/oauth/{provider}/callback", post(oauth_callback_post))
         .route("/recap/{file}", get(recap_public))
         .route("/s/playlists/{token}", get(playlist_share_page))
+        .merge(crate::hosted::router())
         .with_state(state);
     app.merge(web_assets_router(web_enabled))
 }
