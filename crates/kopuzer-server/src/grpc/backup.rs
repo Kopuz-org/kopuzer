@@ -6,7 +6,7 @@ use kopuzer_proto::v1::{
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use crate::db::{BackupMetaRow, BackupRow, NewBackup};
+use crate::db::{BackupMetaRow, BackupRow, DbError, NewBackup};
 use crate::grpc::AppState;
 use crate::grpc::sync::writing_device;
 
@@ -86,6 +86,15 @@ fn row_meta(row: &BackupRow) -> BackupMeta {
     }
 }
 
+fn upload_error(error: DbError) -> Status {
+    match error {
+        DbError::BackupQuotaExceeded(limit) => Status::resource_exhausted(format!(
+            "at most {limit} backups can be stored per user; delete old backups first"
+        )),
+        other => Status::internal(other.to_string()),
+    }
+}
+
 fn parse_id(id: &str) -> Result<Uuid, Status> {
     Uuid::parse_str(id.trim()).map_err(|_| Status::invalid_argument("invalid backup id"))
 }
@@ -127,9 +136,10 @@ impl BackupService for BackupGrpc {
                     key_version: validated.key_version,
                 },
                 self.state.config.backup.max_per_device,
+                self.state.config.backup.max_per_user,
             )
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(upload_error)?;
 
         self.state.metrics.backups_uploaded_total.inc();
         Ok(Response::new(meta_to_proto(&row)))
@@ -230,6 +240,7 @@ mod tests {
                 key_version: 3,
             },
             keep,
+            100,
         )
         .await
         .expect("upload backup")
@@ -347,6 +358,32 @@ mod tests {
         let mut req = request(8);
         req.schema_version = 0;
         assert_eq!(validate_upload(&req, max).unwrap().schema_version, 1);
+    }
+
+    #[tokio::test]
+    async fn backup_uploads_stop_at_the_per_user_limit() {
+        let Some(db) = test_db().await else { return };
+        let user = test_user(&db).await;
+        let new = |device: &'static str| NewBackup {
+            user_id: user,
+            device_id: device,
+            label: "",
+            schema_version: 1,
+            ciphertext: b"x",
+            nonce: &[],
+            key_version: 1,
+        };
+        // Fresh device ids each time: per-device retention never trims.
+        for device in ["a", "b", "c"] {
+            db.upload_backup(&new(device), 5, 3).await.unwrap();
+        }
+        let err = db.upload_backup(&new("d"), 5, 3).await.unwrap_err();
+        assert!(matches!(err, DbError::BackupQuotaExceeded(3)));
+        assert_eq!(upload_error(err).code(), tonic::Code::ResourceExhausted);
+        assert_eq!(db.list_backups(user, None).await.unwrap().len(), 3);
+        // An upload that replaces an old one on the same device still fits.
+        db.upload_backup(&new("a"), 1, 3).await.unwrap();
+        assert_eq!(db.list_backups(user, None).await.unwrap().len(), 3);
     }
 
     #[test]

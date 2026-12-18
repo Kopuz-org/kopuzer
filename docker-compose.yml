@@ -25,6 +25,7 @@ services:
       # Encrypted full backups
       BACKUP_MAX_BYTES: ${BACKUP_MAX_BYTES:-67108864}
       BACKUP_MAX_PER_DEVICE: ${BACKUP_MAX_PER_DEVICE:-5}
+      BACKUP_MAX_PER_USER: ${BACKUP_MAX_PER_USER:-20}
       # OAuth providers (optional; omit to disable)
       OAUTH_GOOGLE_CLIENT_ID: ${OAUTH_GOOGLE_CLIENT_ID:-}
       OAUTH_GOOGLE_CLIENT_SECRET: ${OAUTH_GOOGLE_CLIENT_SECRET:-}

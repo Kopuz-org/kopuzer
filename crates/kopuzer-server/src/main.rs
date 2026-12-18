@@ -87,7 +87,12 @@ async fn main() -> Result<()> {
             state.clone(),
         )))
         .add_service(JamServiceServer::new(JamGrpc::new(state.clone())))
-        .add_service(BackupServiceServer::new(BackupGrpc::new(state.clone())))
+        .add_service(
+            // tonic decodes at most 4 MiB by default; a backup may be up to
+            // BACKUP_MAX_BYTES of ciphertext plus its envelope.
+            BackupServiceServer::new(BackupGrpc::new(state.clone()))
+                .max_decoding_message_size(config.backup.max_bytes.saturating_add(64 * 1024)),
+        )
         .serve_with_shutdown(config.grpc_addr, shutdown_signal());
 
     let http_router = kopuzer_server::http::router(state);

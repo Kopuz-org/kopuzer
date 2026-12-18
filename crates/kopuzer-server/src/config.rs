@@ -78,6 +78,9 @@ pub struct BackupConfig {
     pub max_bytes: usize,
     /// Number of newest backups kept per (user, device).
     pub max_per_device: i64,
+    /// Number of backups kept per user across all devices. Retention is per
+    /// device, so without this a caller could keep adding device ids.
+    pub max_per_user: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +164,7 @@ impl Config {
             backup: BackupConfig {
                 max_bytes: usize_env("BACKUP_MAX_BYTES", 64 * 1024 * 1024),
                 max_per_device: i64_env("BACKUP_MAX_PER_DEVICE", 5).max(1),
+                max_per_user: i64_env("BACKUP_MAX_PER_USER", 20).max(1),
             },
             telemetry: TelemetryConfig {
                 otel_enabled,

@@ -18,6 +18,8 @@ pub enum DbError {
     UnverifiedEmailConflict,
     #[error("not found")]
     NotFound,
+    #[error("backup limit of {0} per user reached")]
+    BackupQuotaExceeded(i64),
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 }
@@ -827,19 +829,22 @@ impl Database {
     }
 
     /// Store an encrypted backup and trim older backups for the same device so
-    /// only the newest `max_per_device` remain. Runs in one transaction.
+    /// only the newest `max_per_device` remain. If the user would then hold
+    /// more than `max_per_user` backups across all devices, nothing is stored
+    /// and `BackupQuotaExceeded` is returned. Runs in one transaction.
     pub async fn upload_backup(
         &self,
         backup: &NewBackup<'_>,
         max_per_device: i64,
+        max_per_user: i64,
     ) -> Result<BackupMetaRow, DbError> {
         let max_per_device = max_per_device.max(1);
+        let max_per_user = max_per_user.max(1);
         let mut tx = self.pool.begin().await?;
-        // Serialize uploads per (user, device) so concurrent uploads cannot
-        // both observe the same row count and skip trimming.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2, 0))")
+        // Serialize uploads per user so concurrent uploads cannot both observe
+        // the same row counts and skip trimming or the per-user limit.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('backup:' || $1::text, 0))")
             .bind(backup.user_id)
-            .bind(backup.device_id)
             .execute(&mut *tx)
             .await?;
 
@@ -880,6 +885,16 @@ impl Database {
         .bind(max_per_device)
         .execute(&mut *tx)
         .await?;
+
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM encrypted_backups WHERE user_id = $1")
+                .bind(backup.user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if total > max_per_user {
+            tx.rollback().await?;
+            return Err(DbError::BackupQuotaExceeded(max_per_user));
+        }
 
         tx.commit().await?;
         Ok(row)
