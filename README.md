@@ -19,6 +19,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural spec
 - **E2EE Op-Log Sync (`SyncService`):** Append-only encrypted deltas deduplicated by `(device_id, client_seq)`, live `WatchOps` stream via Redis Pub/Sub, and encrypted snapshots for compaction or queue handoff.
 - **Anywhere Remote Control (`RemoteControlService`):** Bidirectional device tunnels + Redis Pub/Sub relay so devices can control each other across any network with E2EE payloads.
 - **Listen-Together Jam Rooms (`JamService`):** Short invite codes, server-authoritative clock sync (`JamClockPing`/`JamClockPong`), portable cross-backend track descriptors, and collaborative or host-controlled playback policies.
+- **Opt-in Listening Stats and Recaps (`StatsService`):** Off by default because sync is E2EE; when enabled, records validated and deduplicated listens, computes monthly/yearly totals and top artists/tracks/albums in the caller's UTC offset, and creates expiring public recap cards at `/recap/{token}` (HTML + inline SVG) and `/recap/{token}.svg`.
 - **Observability (Default OFF):** OpenTelemetry OTLP trace exporter (`OTEL_ENABLED=false` by default) and Prometheus `/metrics` endpoint ready for Grafana, Tempo, and Prometheus.
 
 ## Quick Start (Docker Compose)
@@ -37,7 +38,7 @@ OTEL_ENABLED=true PROMETHEUS_METRICS_ENABLED=true docker compose --profile telem
 
 Endpoints:
 - gRPC: `localhost:50051`
-- HTTP health / OAuth callback: `http://localhost:8080/healthz`, `/readyz`, `/oauth/{provider}/callback`
+- HTTP health / OAuth callback / public recaps: `http://localhost:8080/healthz`, `/readyz`, `/oauth/{provider}/callback`, `/recap/{token}`, `/recap/{token}.svg`
 - Prometheus metrics (when enabled): `http://localhost:8080/metrics`
 - Grafana (with `--profile telemetry`): `http://localhost:3000` (`admin` / `admin`)
 

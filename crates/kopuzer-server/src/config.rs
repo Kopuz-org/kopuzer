@@ -14,7 +14,15 @@ pub struct Config {
     pub rate_limit: RateLimitConfig,
     pub oauth: OAuthConfig,
     pub passkey: PasskeyConfig,
+    pub stats: StatsConfig,
     pub telemetry: TelemetryConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatsConfig {
+    /// Lifetime of public recap share links, in seconds. Defaults to 30 days
+    /// and is clamped to at least 60 seconds.
+    pub recap_share_ttl_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +156,9 @@ impl Config {
                 rp_id: env_or("WEBAUTHN_RP_ID", "localhost"),
                 rp_origin: env_or("WEBAUTHN_RP_ORIGIN", "http://localhost:8080"),
                 rp_name: env_or("WEBAUTHN_RP_NAME", "Kopuz"),
+            },
+            stats: StatsConfig {
+                recap_share_ttl_secs: u64_env("RECAP_SHARE_TTL_SECS", 30 * 24 * 3600).max(60),
             },
             telemetry: TelemetryConfig {
                 otel_enabled,

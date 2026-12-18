@@ -133,6 +133,60 @@ pub struct JamRoomRow {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone)]
+pub struct NewListenEvent {
+    pub source: String,
+    pub track_key: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: i64,
+    pub played_at: DateTime<Utc>,
+    pub recording_id: String,
+    pub isrc: String,
+    pub client_id: String,
+}
+
+#[derive(Debug, Clone, Default, FromRow)]
+pub struct RecapTotals {
+    pub total_plays: i64,
+    pub total_ms: i64,
+    pub unique_artists: i64,
+    pub unique_tracks: i64,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct TopItemRow {
+    pub key: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub plays: i64,
+    pub total_ms: i64,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct RecapShareRow {
+    pub token: String,
+    pub user_id: Uuid,
+    pub period: String,
+    pub anchor: String,
+    pub utc_offset_minutes: i32,
+    pub snapshot: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+pub struct NewRecapShare<'a> {
+    pub user_id: Uuid,
+    pub token: &'a str,
+    pub period: &'a str,
+    pub anchor: &'a str,
+    pub utc_offset_minutes: i32,
+    pub snapshot: &'a serde_json::Value,
+    pub expires_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StoredJamState {
     pub rev: u64,
@@ -861,6 +915,247 @@ impl Database {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub async fn get_listening_stats_enabled(&self, user_id: Uuid) -> Result<bool, DbError> {
+        let enabled: Option<bool> =
+            sqlx::query_scalar("SELECT enabled FROM listening_stats_settings WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(enabled.unwrap_or(false))
+    }
+
+    /// Updates the opt-in flag. Disabling with `purge_existing` deletes the
+    /// user's raw listen events and recap shares in the same transaction.
+    pub async fn set_listening_stats_enabled(
+        &self,
+        user_id: Uuid,
+        enabled: bool,
+        purge_existing: bool,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO listening_stats_settings (user_id, enabled, updated_at)
+            VALUES ($1, $2, NOW())
+            ON CONFLICT (user_id) DO UPDATE
+            SET enabled = EXCLUDED.enabled,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(user_id)
+        .bind(enabled)
+        .execute(&mut *tx)
+        .await?;
+
+        if !enabled && purge_existing {
+            sqlx::query("DELETE FROM listen_events WHERE user_id = $1")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM recap_shares WHERE user_id = $1")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(enabled)
+    }
+
+    pub async fn record_listen_events(
+        &self,
+        user_id: Uuid,
+        listens: &[NewListenEvent],
+    ) -> Result<(u32, u32), DbError> {
+        let mut tx = self.pool.begin().await?;
+        let mut accepted = 0u32;
+        let mut deduplicated = 0u32;
+        for listen in listens {
+            let inserted: Option<i64> = sqlx::query_scalar(
+                r#"
+                INSERT INTO listen_events (
+                    user_id, source, track_key, title, artist, album, duration_ms,
+                    played_at, recording_id, isrc, client_id
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                ON CONFLICT (user_id, client_id) WHERE client_id <> '' DO NOTHING
+                RETURNING id
+                "#,
+            )
+            .bind(user_id)
+            .bind(&listen.source)
+            .bind(&listen.track_key)
+            .bind(&listen.title)
+            .bind(&listen.artist)
+            .bind(&listen.album)
+            .bind(listen.duration_ms)
+            .bind(listen.played_at)
+            .bind(&listen.recording_id)
+            .bind(&listen.isrc)
+            .bind(&listen.client_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match inserted {
+                Some(_) => accepted += 1,
+                None => deduplicated += 1,
+            }
+        }
+        tx.commit().await?;
+        Ok((accepted, deduplicated))
+    }
+
+    pub async fn recap_aggregates(
+        &self,
+        user_id: Uuid,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<
+        (
+            RecapTotals,
+            Vec<TopItemRow>,
+            Vec<TopItemRow>,
+            Vec<TopItemRow>,
+        ),
+        DbError,
+    > {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+
+        let totals = sqlx::query_as::<_, RecapTotals>(
+            r#"
+            SELECT COUNT(*)::BIGINT AS total_plays,
+                   COALESCE(SUM(duration_ms), 0)::BIGINT AS total_ms,
+                   COUNT(DISTINCT LOWER(BTRIM(artist)))::BIGINT AS unique_artists,
+                   COUNT(DISTINCT (source, track_key))::BIGINT AS unique_tracks
+            FROM listen_events
+            WHERE user_id = $1 AND played_at >= $2 AND played_at < $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(start)
+        .bind(end)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let top_artists = sqlx::query_as::<_, TopItemRow>(
+            r#"
+            SELECT LOWER(BTRIM(artist)) AS key,
+                   MAX(artist) AS title,
+                   MAX(artist) AS artist,
+                   ''::TEXT AS album,
+                   COUNT(*)::BIGINT AS plays,
+                   COALESCE(SUM(duration_ms), 0)::BIGINT AS total_ms
+            FROM listen_events
+            WHERE user_id = $1 AND played_at >= $2 AND played_at < $3
+            GROUP BY LOWER(BTRIM(artist))
+            ORDER BY plays DESC, total_ms DESC, key ASC
+            LIMIT 5
+            "#,
+        )
+        .bind(user_id)
+        .bind(start)
+        .bind(end)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let top_tracks = sqlx::query_as::<_, TopItemRow>(
+            r#"
+            SELECT track_key AS key,
+                   MAX(title) AS title,
+                   MAX(artist) AS artist,
+                   MAX(album) AS album,
+                   COUNT(*)::BIGINT AS plays,
+                   COALESCE(SUM(duration_ms), 0)::BIGINT AS total_ms
+            FROM listen_events
+            WHERE user_id = $1 AND played_at >= $2 AND played_at < $3
+            GROUP BY source, track_key
+            ORDER BY plays DESC, total_ms DESC, key ASC, source ASC
+            LIMIT 10
+            "#,
+        )
+        .bind(user_id)
+        .bind(start)
+        .bind(end)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let top_albums = sqlx::query_as::<_, TopItemRow>(
+            r#"
+            SELECT LOWER(BTRIM(album)) AS key,
+                   MAX(album) AS title,
+                   MAX(artist) AS artist,
+                   MAX(album) AS album,
+                   COUNT(*)::BIGINT AS plays,
+                   COALESCE(SUM(duration_ms), 0)::BIGINT AS total_ms
+            FROM listen_events
+            WHERE user_id = $1 AND played_at >= $2 AND played_at < $3 AND BTRIM(album) <> ''
+            GROUP BY LOWER(BTRIM(album))
+            ORDER BY plays DESC, total_ms DESC, key ASC
+            LIMIT 5
+            "#,
+        )
+        .bind(user_id)
+        .bind(start)
+        .bind(end)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok((totals, top_artists, top_tracks, top_albums))
+    }
+
+    pub async fn create_recap_share(
+        &self,
+        share: &NewRecapShare<'_>,
+    ) -> Result<RecapShareRow, DbError> {
+        let row = sqlx::query_as::<_, RecapShareRow>(
+            r#"
+            INSERT INTO recap_shares (
+                token, user_id, period, anchor, utc_offset_minutes, snapshot, expires_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING token, user_id, period, anchor, utc_offset_minutes, snapshot, created_at, expires_at
+            "#,
+        )
+        .bind(share.token)
+        .bind(share.user_id)
+        .bind(share.period)
+        .bind(share.anchor)
+        .bind(share.utc_offset_minutes)
+        .bind(share.snapshot)
+        .bind(share.expires_at)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn get_active_recap_share(
+        &self,
+        token: &str,
+    ) -> Result<Option<RecapShareRow>, DbError> {
+        let row = sqlx::query_as::<_, RecapShareRow>(
+            r#"
+            SELECT token, user_id, period, anchor, utc_offset_minutes, snapshot, created_at, expires_at
+            FROM recap_shares
+            WHERE token = $1 AND expires_at > NOW()
+            "#,
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn delete_recap_share(&self, user_id: Uuid, token: &str) -> Result<bool, DbError> {
+        let result = sqlx::query("DELETE FROM recap_shares WHERE token = $1 AND user_id = $2")
+            .bind(token)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 }
 

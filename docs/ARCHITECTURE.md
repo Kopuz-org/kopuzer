@@ -4,16 +4,17 @@ This document specifies the system architecture, wire contracts, security bounda
 
 ## 1. System Overview & Goals
 
-Kopuzer provides three capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
+Kopuzer provides four capabilities that benefit from an always-on, horizontally scalable rendezvous layer:
 
 1. **End-to-End Encrypted State Sync (`SyncService`):** Lossless synchronization of listening logs, favorites, playlists, playlist folders, settings, and queue handoff snapshots across desktop and mobile devices, even when devices are never online simultaneously.
 2. **Anywhere Remote Control (`RemoteControlService`):** Encrypted bidirectional command relay between a user's online Kopuz daemons over any network (Wi-Fi or cellular) without NAT traversal or port forwarding.
 3. **Listen-Together Jam Rooms (`JamService`):** Real-time shared listening rooms with server-authoritative playback clocks and portable cross-backend track descriptors.
+4. **Opt-in Listening Stats and Recaps (`StatsService`):** Users who explicitly opt in can record plaintext listen metadata and fetch monthly/yearly recaps, top artists, tracks, and albums, plus expiring public share cards.
 
 ### Design Principles
 
 - **Stateless application replicas:** All durable state lives in PostgreSQL; all ephemeral challenges, IP rate limits, presence TTLs, and cross-replica fanout live in Redis. Any number of `kopuzer` pods can run behind a gRPC load balancer.
-- **Zero-knowledge sync and remote control:** Sync operations, snapshots, playback state summaries, and remote control commands are opaque AEAD ciphertexts (`ciphertext`, `nonce`, `key_version`). The server never sees plaintext playlists, listening history, or track titles outside explicit Jam rooms.
+- **Zero-knowledge sync and remote control:** Sync operations, snapshots, playback state summaries, and remote control commands are opaque AEAD ciphertexts (`ciphertext`, `nonce`, `key_version`). The server never sees plaintext playlists, listening history, or track titles outside explicit Jam rooms and the opt-in `StatsService` listening stats flow (`RecordListens`). Sync itself stays end-to-end encrypted even when listening stats are enabled.
 - **Opt-in observability:** OpenTelemetry OTLP exporting and Prometheus metrics are disabled by default (`OTEL_ENABLED=false`, `PROMETHEUS_METRICS_ENABLED=false`) so minimal self-hosted deployments incur zero telemetry overhead.
 
 ## 2. High-Level Topology
@@ -45,8 +46,8 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
-| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`) |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
+| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), public `/recap/{token}` and `/recap/{token}.svg` share cards |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
 
@@ -59,6 +60,7 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `SyncService` | `PushOps`, `PullOps`, `PutSnapshot`, `GetSnapshot`, `WatchOps` | Server stream (`WatchOps`) | Bearer JWT |
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
 | `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
+| `StatsService` | `GetSettings`, `UpdateSettings`, `RecordListens`, `GetRecap`, `CreateRecapShare`, `DeleteRecapShare` | Unary | Bearer JWT |
 
 ## 4. Authentication & Security Architecture
 
@@ -177,9 +179,20 @@ The portable profile (sources without credentials, themes, layout, playback and 
 
 Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `album`, `duration_ms`, and optional `source_hints` (e.g. `ytmusic`, `spotify`). Each participant's Kopuz daemon resolves tracks against its own active source (Jellyfin, Navidrome, YouTube Music, Spotify, or local files).
 
-## 8. Data Model & Redis Keyspace
+## 8. Opt-in Listening Stats and Recaps (`StatsService`)
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql`)
+Listening stats are strictly opt-in and off by default because sync is otherwise end-to-end encrypted. Only `RecordListens` carries plaintext listen metadata (`source`, `track_key`, `title`, `artist`, `album`, `duration_ms`, `played_at`, optional ids); all other sync namespaces remain opaque AEAD ciphertexts.
+
+- **Settings:** `GetSettings` returns `enabled` (`false` when no settings row exists). `UpdateSettings` with `enabled=true` records the opt-in. Setting `enabled=false` keeps retained history unless `purge_existing=true`, which deletes the user's `listen_events` and `recap_shares` in one transaction. While disabled, `RecordListens` fails with `FAILED_PRECONDITION("listening stats are disabled, enable opt-in first")`.
+- **Validation and deduplication:** `RecordListens` accepts at most 500 listens per batch. `source` (64 bytes), `track_key` (512), `title` (512), and `artist` (512) are required and non-empty after trimming. `album` (512), `recording_id` (128), `isrc` (64), and `client_id` (128) are optional. `duration_ms` must be 1 to 24 hours, and `played_at_unix_ms` must be positive and at most 5 minutes in the future. When `client_id` is non-empty, duplicates are deduplicated per `(user_id, client_id)` through a partial unique index with `ON CONFLICT DO NOTHING`; the response reports `accepted` and `deduplicated` counts. Empty `client_id` values are never deduplicated.
+- **Recap bounds:** `GetRecap` and `CreateRecapShare` take `period` (`"month"` or `"year"`, empty defaults to `"month"`), `anchor` (`YYYY-MM` or `YYYY`, empty defaults to the current period in the supplied offset), and `utc_offset_minutes` (clamped to `-840..=840`). Local midnight at the period start and end are converted from the fixed offset to UTC, yielding a half-open `[start, end)` range used for all queries. `Recap.period_start` and `Recap.period_end` are UTC RFC 3339 timestamps.
+- **Aggregations:** Totals are `COUNT(*)`, `SUM(duration_ms)`, `COUNT(DISTINCT LOWER(BTRIM(artist)))`, and `COUNT(DISTINCT (source, track_key))`. Top lists are computed in PostgreSQL with the `(user_id, played_at)` index and deterministic ordering (`plays DESC`, `total_ms DESC`, `key ASC`, with `source ASC` for tracks): top 5 artists (`key = LOWER(BTRIM(artist))`), top 10 tracks (grouped by `(source, track_key)`), and top 5 albums (`key = LOWER(BTRIM(album))`, skipping empty albums). When stats are disabled, `GetRecap` still validates the period and returns an empty recap with `enabled=false` and zero totals instead of exposing retained events.
+- **Shares:** `CreateRecapShare` freezes the computed recap as JSONB in `recap_shares` under a random 32-byte base64url token and returns `url_path = "/recap/{token}"` with `expires_at_unix_ms`. Links expire after `RECAP_SHARE_TTL_SECS` (default 30 days, minimum 60 seconds); later listens never mutate an existing snapshot. `DeleteRecapShare` removes only the caller's own share.
+- **Public HTTP:** `GET /recap/{token}` returns an HTML page with a summary and an inline SVG card; `GET /recap/{token}.svg` returns the card as `image/svg+xml`. Both are unauthenticated, return 404 when a token is missing or expired, send `Cache-Control: no-store`, escape all untrusted text, use no external scripts, and never expose the user's email.
+
+## 9. Data Model & Redis Keyspace
+
+### PostgreSQL Schema (`migrations/20261129000001_initial.sql` and `migrations/20261218000007_listening_stats.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -191,6 +204,9 @@ Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `
 | `sync_ops` | `server_seq BIGSERIAL` | Unique `(user_id, device_id, client_seq)`, index `(user_id, server_seq)` | Append-only E2EE op-log |
 | `sync_snapshots` | `(user_id, kind)` | Upsert per kind | Latest E2EE checkpoint / queue handoff blob |
 | `jam_rooms` | `id UUID` | Unique `invite_code` | Persistent Jam room metadata and JSONB playback/queue state |
+| `listening_stats_settings` | `user_id UUID` | FK `users(id)` cascade | Opt-in flag and update timestamp for listening stats |
+| `listen_events` | `id BIGSERIAL` | Unique `(user_id, client_id) WHERE client_id <> ''`, index `(user_id, played_at)` | Plaintext listen metadata stored only after opt-in |
+| `recap_shares` | `token TEXT` | Index `(user_id, expires_at)` | Frozen recap snapshots for public share cards |
 
 ### Redis Keyspace & Pub/Sub Channels
 
@@ -206,7 +222,7 @@ Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
 
-## 9. Observability & Telemetry (Default OFF)
+## 10. Observability & Telemetry (Default OFF)
 
 Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METRICS_ENABLED` (default mirrors `OTEL_ENABLED`):
 
@@ -220,9 +236,10 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 
-## 10. Deployment & Operations
+## 11. Deployment & Operations
 
 - **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`.
 - **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources).
 - **Kubernetes Helm Chart (`charts/kopuzer`):** Non-root `readOnlyRootFilesystem` pods, separate gRPC (`appProtocol: grpc`) and HTTP Ingress support, `existingSecret` support for Vault/ExternalSecrets, `/healthz` + `/readyz` probes, optional HPA, and optional Prometheus Operator `ServiceMonitor`.
 - **Graceful shutdown:** Handles `SIGINT` and `SIGTERM`, draining both Tonic gRPC and Axum HTTP servers and flushing any active OpenTelemetry span batch before process exit.
+- **Recap share TTL:** `RECAP_SHARE_TTL_SECS` controls public recap link lifetime (default `2592000` = 30 days, clamped to at least 60 seconds).

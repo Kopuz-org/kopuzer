@@ -1,8 +1,10 @@
-//! Tonic gRPC service implementations for Auth, E2EE Sync, Remote Control, and Jam.
+//! Tonic gRPC service implementations for Auth, E2EE Sync, Remote Control, Jam,
+//! and opt-in listening stats.
 
 pub mod auth;
 pub mod jam;
 pub mod remote;
+pub mod stats;
 pub mod sync;
 
 use std::sync::Arc;
@@ -121,4 +123,88 @@ fn rate_limited_status(retry_after_secs: u64) -> Status {
         status.metadata_mut().insert("retry-after", val);
     }
     status
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tonic::Request;
+    use uuid::Uuid;
+
+    use super::AppState;
+    use crate::auth::mint_access_token;
+    use crate::auth::oauth::OAuthVerifier;
+    use crate::auth::passkey::PasskeyService;
+    use crate::config::{
+        Config, JwtConfig, OAuthConfig, PasskeyConfig, RateLimitConfig, StatsConfig,
+        TelemetryConfig,
+    };
+    use crate::db::Database;
+    use crate::redis_store::RedisStore;
+    use crate::telemetry::Metrics;
+
+    /// Builds an `AppState` backed by the test database without requiring a
+    /// live Redis server.
+    pub(crate) fn test_state(db: Database) -> AppState {
+        let rate_limit = RateLimitConfig {
+            max_login_attempts: 3,
+            cooldown_secs: 60,
+        };
+        let passkey = PasskeyConfig {
+            enabled: false,
+            rp_id: "localhost".into(),
+            rp_origin: "http://localhost:8080".into(),
+            rp_name: "Kopuz".into(),
+        };
+        let config = Arc::new(Config {
+            grpc_addr: "127.0.0.1:0".parse().unwrap(),
+            http_addr: "127.0.0.1:0".parse().unwrap(),
+            database_url: "postgres://test".into(),
+            redis_url: "redis://127.0.0.1:6379".into(),
+            trust_proxy_headers: false,
+            jwt: JwtConfig {
+                secret: "test-secret-that-is-at-least-32-characters-long".into(),
+                issuer: "kopuzer-test".into(),
+                access_ttl: Duration::from_secs(900),
+                refresh_ttl: Duration::from_secs(3600),
+            },
+            rate_limit: rate_limit.clone(),
+            oauth: OAuthConfig::default(),
+            passkey: passkey.clone(),
+            stats: StatsConfig {
+                recap_share_ttl_secs: 3600,
+            },
+            telemetry: TelemetryConfig {
+                otel_enabled: false,
+                otlp_endpoint: "http://127.0.0.1:4317".into(),
+                service_name: "kopuzer".into(),
+                prometheus_metrics_enabled: false,
+                json_logs: false,
+            },
+        });
+        AppState {
+            config: Arc::clone(&config),
+            db,
+            redis: RedisStore::disconnected("redis://127.0.0.1:6379", rate_limit)
+                .expect("test Redis store"),
+            oauth: OAuthVerifier::new(OAuthConfig::default()).expect("test OAuth verifier"),
+            passkeys: PasskeyService::new(&passkey).expect("test passkey service"),
+            metrics: Arc::new(Metrics::new().expect("test metrics")),
+        }
+    }
+
+    pub(crate) fn authed_request<T>(state: &AppState, user_id: Uuid, message: T) -> Request<T> {
+        let (token, _) =
+            mint_access_token(&state.config.jwt, user_id, "test-device").expect("mint test token");
+        let mut request = Request::new(message);
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid metadata value"),
+        );
+        request
+    }
 }

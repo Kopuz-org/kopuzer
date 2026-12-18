@@ -81,7 +81,7 @@ const JAM_MEMBERS_TTL_SECS: i64 = 12 * 60 * 60;
 #[derive(Clone)]
 pub struct RedisStore {
     client: redis::Client,
-    conn: ConnectionManager,
+    conn: Option<ConnectionManager>,
     rate_limit: RateLimitConfig,
 }
 
@@ -93,13 +93,31 @@ impl RedisStore {
             .context("failed to connect to Redis")?;
         Ok(Self {
             client,
-            conn,
+            conn: Some(conn),
             rate_limit,
         })
     }
 
+    /// Builds a store without opening a Redis connection. Used by tests that
+    /// only exercise database-backed handlers.
+    #[cfg(test)]
+    pub fn disconnected(redis_url: &str, rate_limit: RateLimitConfig) -> Result<Self> {
+        let client = redis::Client::open(redis_url).context("invalid REDIS_URL")?;
+        Ok(Self {
+            client,
+            conn: None,
+            rate_limit,
+        })
+    }
+
+    fn conn(&self) -> Result<ConnectionManager> {
+        self.conn
+            .clone()
+            .context("Redis connection is not available")
+    }
+
     pub async fn ping(&self) -> Result<()> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let pong: String = redis::cmd("PING").query_async(&mut conn).await?;
         if pong != "PONG" {
             anyhow::bail!("unexpected Redis PING response: {pong}");
@@ -120,7 +138,7 @@ impl RedisStore {
 
     /// Check whether `ip` is currently in the 1-hour login cooldown.
     pub async fn check_login_rate_limit(&self, ip: &str) -> Result<RateLimitStatus> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let key = Self::login_key(ip);
         let attempts: Option<u32> = conn.get(&key).await?;
         let attempts = attempts.unwrap_or(0);
@@ -144,7 +162,7 @@ impl RedisStore {
     /// `max_login_attempts` (default 3), locks out `ip` for `cooldown_secs`
     /// (default 3600s = 1 hour).
     pub async fn record_login_failure(&self, ip: &str) -> Result<RateLimitStatus> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let script = Script::new(LOGIN_FAIL_LUA);
         let (attempts, ttl): (u32, i64) = script
             .key(Self::login_key(ip))
@@ -165,19 +183,19 @@ impl RedisStore {
 
     /// Reset the failed login attempt counter for `ip` upon successful login.
     pub async fn reset_login_attempts(&self, ip: &str) -> Result<()> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let _: usize = conn.del(Self::login_key(ip)).await?;
         Ok(())
     }
 
     pub async fn set_ephemeral(&self, key: &str, value: &str, ttl: Duration) -> Result<()> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let _: () = conn.set_ex(key, value, ttl.as_secs().max(1)).await?;
         Ok(())
     }
 
     pub async fn take_ephemeral(&self, key: &str) -> Result<Option<String>> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let value: Option<String> = conn.get_del(key).await?;
         Ok(value)
     }
@@ -188,7 +206,7 @@ impl RedisStore {
         user_id: &str,
         presence: &OnlineDevicePresence,
     ) -> Result<()> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let key = format!("kopuzer:online:{user_id}:{}", presence.device_id);
         let index_key = format!("kopuzer:online_set:{user_id}");
         let encoded = serde_json::to_string(presence)?;
@@ -199,7 +217,7 @@ impl RedisStore {
     }
 
     pub async fn remove_online_device(&self, user_id: &str, device_id: &str) -> Result<()> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let key = format!("kopuzer:online:{user_id}:{device_id}");
         let index_key = format!("kopuzer:online_set:{user_id}");
         let _: usize = conn.del(&key).await?;
@@ -215,7 +233,7 @@ impl RedisStore {
         device_id: &str,
         connection_id: &str,
     ) -> Result<bool> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let key = format!("kopuzer:online:{user_id}:{device_id}");
         let index_key = format!("kopuzer:online_set:{user_id}");
         let script = Script::new(REMOVE_ONLINE_IF_CONN_LUA);
@@ -230,7 +248,7 @@ impl RedisStore {
     }
 
     pub async fn list_online_devices(&self, user_id: &str) -> Result<Vec<OnlineDevicePresence>> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let index_key = format!("kopuzer:online_set:{user_id}");
         let ids: Vec<String> = conn.smembers(&index_key).await?;
         let mut devices = Vec::new();
@@ -248,7 +266,7 @@ impl RedisStore {
     }
 
     pub async fn add_jam_member(&self, room_id: &str, member: &JamPresence) -> Result<()> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let key = jam_members_key(room_id);
         let encoded = serde_json::to_string(member)?;
         let _: () = conn.hset(&key, &member.device_id, encoded).await?;
@@ -257,14 +275,14 @@ impl RedisStore {
     }
 
     pub async fn remove_jam_member(&self, room_id: &str, device_id: &str) -> Result<()> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let _: usize = conn.hdel(jam_members_key(room_id), device_id).await?;
         Ok(())
     }
 
     /// Everyone connected to the room, earliest joiner first.
     pub async fn list_jam_members(&self, room_id: &str) -> Result<Vec<JamPresence>> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let raw: Vec<String> = conn.hvals(jam_members_key(room_id)).await?;
         let mut members: Vec<JamPresence> = raw
             .iter()
@@ -275,7 +293,7 @@ impl RedisStore {
     }
 
     pub async fn publish(&self, channel: &str, payload: &str) -> Result<usize> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.conn()?;
         let subscribers: usize = conn.publish(channel, payload).await?;
         Ok(subscribers)
     }
