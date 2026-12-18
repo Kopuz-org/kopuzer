@@ -10,6 +10,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "proto/kopuzer/v1/sync.proto",
         "proto/kopuzer/v1/remote.proto",
         "proto/kopuzer/v1/jam.proto",
+        "proto/kopuzer/v1/metadata.proto",
     ];
     let descriptors = protox::compile(protos, ["proto"])?;
     std::fs::write(

@@ -11,7 +11,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam)
+      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Metadata)
       - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks)
     environment:
       KOPUZER_GRPC_ADDR: 0.0.0.0:50051
@@ -43,6 +43,15 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
       OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-kopuzer}
       PROMETHEUS_METRICS_ENABLED: ${PROMETHEUS_METRICS_ENABLED:-false}
+      # Shared metadata cache (lyrics, cover art, MusicBrainz)
+      METADATA_CACHE_ENABLED: ${METADATA_CACHE_ENABLED:-true}
+      LRCLIB_BASE_URL: ${LRCLIB_BASE_URL:-https://lrclib.net}
+      COVERART_BASE_URL: ${COVERART_BASE_URL:-https://coverartarchive.org}
+      MUSICBRAINZ_BASE_URL: ${MUSICBRAINZ_BASE_URL:-https://musicbrainz.org}
+      METADATA_USER_AGENT: "${METADATA_USER_AGENT:-kopuzer/0.1.0 (https://github.com/Kopuz-org/kopuzer)}"
+      METADATA_HTTP_TIMEOUT_SECS: ${METADATA_HTTP_TIMEOUT_SECS:-10}
+      METADATA_POSITIVE_TTL_SECS: ${METADATA_POSITIVE_TTL_SECS:-604800}
+      METADATA_NEGATIVE_TTL_SECS: ${METADATA_NEGATIVE_TTL_SECS:-3600}
 
   postgres:
     image: postgres:17-alpine

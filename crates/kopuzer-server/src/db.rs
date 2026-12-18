@@ -123,6 +123,31 @@ pub struct SyncSnapshotRow {
 }
 
 #[derive(Debug, Clone, FromRow)]
+pub struct MetadataCacheRow {
+    pub cache_key: String,
+    pub kind: String,
+    pub payload: Vec<u8>,
+    pub content_type: String,
+    pub provider: String,
+    pub source_url: String,
+    pub found: bool,
+    pub fetched_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewMetadataCache<'a> {
+    pub cache_key: &'a str,
+    pub kind: &'a str,
+    pub payload: &'a [u8],
+    pub content_type: &'a str,
+    pub provider: &'a str,
+    pub source_url: &'a str,
+    pub found: bool,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
 pub struct JamRoomRow {
     pub id: Uuid,
     pub invite_code: String,
@@ -195,6 +220,11 @@ impl Database {
             .fetch_one(&self.pool)
             .await?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
     }
 
     pub async fn create_user_with_password(
@@ -788,6 +818,64 @@ impl Database {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    /// Returns a fresh (unexpired) metadata cache row and opportunistically
+    /// removes an expired row for the same key.
+    pub async fn get_metadata_cache(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<MetadataCacheRow>, DbError> {
+        let row = sqlx::query_as::<_, MetadataCacheRow>(
+            r#"
+            SELECT cache_key, kind, payload, content_type, provider, source_url, found, fetched_at, expires_at
+            FROM metadata_cache
+            WHERE cache_key = $1 AND expires_at > NOW()
+            "#,
+        )
+        .bind(cache_key)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if row.is_none() {
+            let _ = sqlx::query(
+                "DELETE FROM metadata_cache WHERE cache_key = $1 AND expires_at <= NOW()",
+            )
+            .bind(cache_key)
+            .execute(&self.pool)
+            .await;
+        }
+        Ok(row)
+    }
+
+    pub async fn put_metadata_cache(&self, entry: &NewMetadataCache<'_>) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            INSERT INTO metadata_cache
+                (cache_key, kind, payload, content_type, provider, source_url, found, fetched_at, expires_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), $8)
+            ON CONFLICT (cache_key) DO UPDATE
+            SET kind = EXCLUDED.kind,
+                payload = EXCLUDED.payload,
+                content_type = EXCLUDED.content_type,
+                provider = EXCLUDED.provider,
+                source_url = EXCLUDED.source_url,
+                found = EXCLUDED.found,
+                fetched_at = NOW(),
+                expires_at = EXCLUDED.expires_at
+            "#,
+        )
+        .bind(entry.cache_key)
+        .bind(entry.kind)
+        .bind(entry.payload)
+        .bind(entry.content_type)
+        .bind(entry.provider)
+        .bind(entry.source_url)
+        .bind(entry.found)
+        .bind(entry.expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn create_jam_room(

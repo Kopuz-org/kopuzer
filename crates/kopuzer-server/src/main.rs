@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use kopuzer_proto::FILE_DESCRIPTOR_SET;
 use kopuzer_proto::v1::auth_service_server::AuthServiceServer;
 use kopuzer_proto::v1::jam_service_server::JamServiceServer;
+use kopuzer_proto::v1::metadata_service_server::MetadataServiceServer;
 use kopuzer_proto::v1::remote_control_service_server::RemoteControlServiceServer;
 use kopuzer_proto::v1::sync_service_server::SyncServiceServer;
 use tonic::transport::Server;
@@ -15,6 +16,7 @@ use kopuzer_server::db::Database;
 use kopuzer_server::grpc::AppState;
 use kopuzer_server::grpc::auth::AuthGrpc;
 use kopuzer_server::grpc::jam::JamGrpc;
+use kopuzer_server::grpc::metadata::MetadataGrpc;
 use kopuzer_server::grpc::remote::RemoteGrpc;
 use kopuzer_server::grpc::sync::SyncGrpc;
 use kopuzer_server::redis_store::RedisStore;
@@ -30,6 +32,7 @@ async fn main() -> Result<()> {
         http = %config.http_addr,
         otel_enabled = config.telemetry.otel_enabled,
         passkeys_enabled = config.passkey.enabled,
+        metadata_enabled = config.metadata.enabled,
         rate_limit_attempts = config.rate_limit.max_login_attempts,
         rate_limit_cooldown_secs = config.rate_limit.cooldown_secs,
         "starting kopuzer"
@@ -52,6 +55,8 @@ async fn main() -> Result<()> {
         passkeys,
         metrics,
     };
+    let metadata_grpc =
+        MetadataGrpc::new(state.clone()).context("failed to build metadata HTTP client")?;
 
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
@@ -65,6 +70,9 @@ async fn main() -> Result<()> {
         .await;
     health_reporter
         .set_serving::<JamServiceServer<JamGrpc>>()
+        .await;
+    health_reporter
+        .set_serving::<MetadataServiceServer<MetadataGrpc>>()
         .await;
 
     let reflection = tonic_reflection::server::Builder::configure()
@@ -82,6 +90,7 @@ async fn main() -> Result<()> {
             state.clone(),
         )))
         .add_service(JamServiceServer::new(JamGrpc::new(state.clone())))
+        .add_service(MetadataServiceServer::new(metadata_grpc))
         .serve_with_shutdown(config.grpc_addr, shutdown_signal());
 
     let http_router = kopuzer_server::http::router(state);

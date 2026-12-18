@@ -9,11 +9,13 @@ Kopuzer provides three capabilities that benefit from an always-on, horizontally
 1. **End-to-End Encrypted State Sync (`SyncService`):** Lossless synchronization of listening logs, favorites, playlists, playlist folders, settings, and queue handoff snapshots across desktop and mobile devices, even when devices are never online simultaneously.
 2. **Anywhere Remote Control (`RemoteControlService`):** Encrypted bidirectional command relay between a user's online Kopuz daemons over any network (Wi-Fi or cellular) without NAT traversal or port forwarding.
 3. **Listen-Together Jam Rooms (`JamService`):** Real-time shared listening rooms with server-authoritative playback clocks and portable cross-backend track descriptors.
+4. **Shared Metadata Cache (`MetadataService`):** Server-side caching of public lyrics, cover art, and MusicBrainz recording metadata so devices share one copy and stay within upstream rate limits.
 
 ### Design Principles
 
 - **Stateless application replicas:** All durable state lives in PostgreSQL; all ephemeral challenges, IP rate limits, presence TTLs, and cross-replica fanout live in Redis. Any number of `kopuzer` pods can run behind a gRPC load balancer.
-- **Zero-knowledge sync and remote control:** Sync operations, snapshots, playback state summaries, and remote control commands are opaque AEAD ciphertexts (`ciphertext`, `nonce`, `key_version`). The server never sees plaintext playlists, listening history, or track titles outside explicit Jam rooms.
+- **Zero-knowledge sync and remote control:** Sync operations, snapshots, playback state summaries, and remote control commands are opaque AEAD ciphertexts (`ciphertext`, `nonce`, `key_version`). The server never sees plaintext playlists, listening history, or track titles outside explicit Jam rooms and metadata cache lookups.
+- **Shared public catalog cache:** Lyrics, cover art, and MusicBrainz metadata are public catalog data. Cached entries live in PostgreSQL and are shared by all authenticated users.
 - **Opt-in observability:** OpenTelemetry OTLP exporting and Prometheus metrics are disabled by default (`OTEL_ENABLED=false`, `PROMETHEUS_METRICS_ENABLED=false`) so minimal self-hosted deployments incur zero telemetry overhead.
 
 ## 2. High-Level Topology
@@ -27,7 +29,7 @@ flowchart LR
     Ingress --> Pod1["kopuzer Pod 1"]
     Ingress --> Pod2["kopuzer Pod N"]
 
-    Pod1 --> PG[("PostgreSQL 17\nUsers, Identities, Passkeys,\nSync Ops, Snapshots, Jam Rooms")]
+    Pod1 --> PG[("PostgreSQL 17\nUsers, Identities, Passkeys,\nSync Ops, Snapshots, Jam Rooms,\nMetadata Cache")]
     Pod2 --> PG
 
     Pod1 --> Redis[("Redis 7\nIP Rate Limits, Challenges,\nPresence TTLs, Pub/Sub Fanout")]
@@ -45,7 +47,7 @@ Kopuzer exposes two listeners:
 
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
-| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
+| `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC | `AuthService`, `SyncService`, `RemoteControlService`, `JamService`, `MetadataService`, `grpc.health.v1.Health`, `grpc.reflection.v1` |
 | `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
@@ -59,6 +61,7 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 | `SyncService` | `PushOps`, `PullOps`, `PutSnapshot`, `GetSnapshot`, `WatchOps` | Server stream (`WatchOps`) | Bearer JWT |
 | `RemoteControlService` | `ConnectDevice`, `ListOnlineDevices`, `SendCommand` | Bidi stream (`ConnectDevice`) | Bearer JWT |
 | `JamService` | `CreateRoom`, `JoinRoom`, `LeaveRoom`, `GetRoom`, `JamStream` | Bidi stream (`JamStream`) | Bearer JWT |
+| `MetadataService` | `GetLyrics`, `GetCoverArt`, `GetTrackMetadata` | Unary | Bearer JWT |
 
 ## 4. Authentication & Security Architecture
 
@@ -177,9 +180,37 @@ The portable profile (sources without credentials, themes, layout, playback and 
 
 Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `album`, `duration_ms`, and optional `source_hints` (e.g. `ytmusic`, `spotify`). Each participant's Kopuz daemon resolves tracks against its own active source (Jellyfin, Navidrome, YouTube Music, Spotify, or local files).
 
-## 8. Data Model & Redis Keyspace
+## 8. Shared Metadata Cache (`MetadataService`)
 
-### PostgreSQL Schema (`migrations/20261129000001_initial.sql`)
+`MetadataService` is a shared, server-side cache in front of three public catalog providers. Every RPC requires a Bearer JWT (`AppState::authenticate`), validates that search keys are present and bounded in length (text fields at most 512 bytes, MBIDs at most 128 bytes, ISRCs at most 32 bytes), and returns `INVALID_ARGUMENT` on bad input. When `METADATA_CACHE_ENABLED=false`, RPCs return `FAILED_PRECONDITION` after authentication and make no outbound requests.
+
+### Upstream Providers
+
+| RPC | Provider | Upstream Request | Notes |
+| --- | -------- | ---------------- | ----- |
+| `GetLyrics` | LRCLIB (`LRCLIB_BASE_URL`, default `https://lrclib.net`) | `GET /api/get?track_name=...&artist_name=...&album_name=...&duration=...` | Duration is sent in seconds (`duration_ms / 1000`). `syncedLyrics` is parsed from LRC timestamps into `LyricLine` entries; `plainLyrics` populates `plain_lyrics` and is derived from synced lines when absent. Upstream 404 or empty lyrics returns `found=false`. |
+| `GetCoverArt` | Cover Art Archive (`COVERART_BASE_URL`, default `https://coverartarchive.org`) | `GET /release/{release_id}/front-{size}` | `size` defaults to `500` and accepts `250`, `500`, or `1200`. Redirects are followed (up to 10). Only `image/*` content types are accepted, with a 10 MiB body cap. When `release_id` is missing, the release is resolved through MusicBrainz recording metadata using `recording_id` (or title/artist search) and each returned release ID is tried in order. |
+| `GetTrackMetadata` | MusicBrainz (`MUSICBRAINZ_BASE_URL`, default `https://musicbrainz.org`) | `GET /ws/2/recording/{mbid}?fmt=json&inc=releases+artist-credits` or `GET /ws/2/recording?query=...&fmt=json&limit=1` | Parses title, artist credit, first release album and album artist, release IDs, duration, and ISRC. MusicBrainz requests are globally rate limited to at most 1 request per second per replica and send `METADATA_USER_AGENT` (default `kopuzer/0.1.0 (https://github.com/Kopuz-org/kopuzer)`). |
+
+All upstream HTTP calls use `METADATA_HTTP_TIMEOUT_SECS` (default `10`). Network failures, timeouts, and non-404 upstream HTTP errors return gRPC `UNAVAILABLE` and are not cached. Malformed upstream payloads, unexpected non-image cover responses, and oversized bodies return `INTERNAL` and are not cached. Upstream 404s are cached as negative entries.
+
+### Cache Storage, Keys, and TTLs
+
+Cached entries live in PostgreSQL table `metadata_cache` (`cache_key TEXT PRIMARY KEY`, `kind`, `payload BYTEA`, `content_type`, `provider`, `source_url`, `found`, `fetched_at`, `expires_at`) and are shared across all users. Payloads are self-contained encoded protobuf messages; cover rows also store the image content type. Fresh rows with `expires_at > NOW()` are served with `from_cache=true`, including negative entries (`found=false`, `from_cache=true`). Expired rows are ignored and opportunistically deleted on read.
+
+Cache keys are namespaced by kind and normalized (trimmed, case-folded, whitespace-collapsed) query:
+
+| Kind | Key format |
+| ---- | ---------- |
+| Lyrics | `lyrics:<sha256(length-prefixed normalized title, artist, album, duration_ms, recording_id)>` |
+| Cover art | `cover:<release_id>:<size>`, or `cover:recording:<recording_id>:<size>` / `cover:search:<sha256>:<size>` when no release ID is supplied |
+| Track metadata | `meta:<recording_id>`, `meta:isrc:<isrc>`, or `meta:search:<sha256 of normalized title/artist>` |
+
+`METADATA_POSITIVE_TTL_SECS` (default `604800`, 7 days) applies to found results and `METADATA_NEGATIVE_TTL_SECS` (default `3600`, 1 hour) applies to negative markers. Writes use `INSERT ... ON CONFLICT DO UPDATE`, so concurrent misses for the same key are safe: duplicate upstream fetches may occur (single-flight coalescing is not implemented), but each row is replaced atomically with a complete payload and readers never observe partial data.
+
+## 9. Data Model & Redis Keyspace
+
+### PostgreSQL Schema (`migrations/*.sql`)
 
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
@@ -191,6 +222,7 @@ Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `
 | `sync_ops` | `server_seq BIGSERIAL` | Unique `(user_id, device_id, client_seq)`, index `(user_id, server_seq)` | Append-only E2EE op-log |
 | `sync_snapshots` | `(user_id, kind)` | Upsert per kind | Latest E2EE checkpoint / queue handoff blob |
 | `jam_rooms` | `id UUID` | Unique `invite_code` | Persistent Jam room metadata and JSONB playback/queue state |
+| `metadata_cache` | `cache_key TEXT` | Index `expires_at` | Shared lyrics, cover art, and MusicBrainz cache with positive/negative TTLs |
 
 ### Redis Keyspace & Pub/Sub Channels
 
@@ -206,7 +238,7 @@ Each `JamTrack` carries `musicbrainz_recording_id`, `isrc`, `title`, `artist`, `
 | `kopuzer:remote:{user_id}:{device_id}` | Pub/Sub | n/a | Cross-replica remote command relay |
 | `kopuzer:jam:{room_id}` | Pub/Sub | n/a | Live Jam playback and membership broadcasts |
 
-## 9. Observability & Telemetry (Default OFF)
+## 10. Observability & Telemetry (Default OFF)
 
 Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METRICS_ENABLED` (default mirrors `OTEL_ENABLED`):
 
@@ -220,7 +252,7 @@ Telemetry is controlled by `OTEL_ENABLED` (default `false`) and `PROMETHEUS_METR
   - `kopuzer_active_device_tunnels`
   - `kopuzer_active_jam_members`
 
-## 10. Deployment & Operations
+## 11. Deployment & Operations
 
 - **Container image (`Dockerfile`):** Multi-stage build (`rust:1-slim-bookworm` -> `debian:bookworm-slim`), non-root user `kopuzer` (`uid 10001`), built-in `HEALTHCHECK` against `/healthz`.
 - **Docker Compose (`docker-compose.yml`):** Ships Kopuzer + PostgreSQL 17 + Redis 7 out of the box, plus an opt-in `--profile telemetry` stack (OTel Collector, Tempo, Prometheus, and Grafana with pre-provisioned datasources).
