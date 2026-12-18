@@ -963,13 +963,42 @@ async fn streaming_supports_ranges_head_and_query_token() {
     );
     assert!(body_bytes(response).await.is_empty());
 
-    // Media players without header support can authenticate with a query token.
+    // A full access token in the query string is refused: URLs leak into
+    // history and proxy logs.
     let response = send(
         &env.router,
         Request::builder()
             .uri(format!(
                 "/api/v1/hosted/tracks/{track_id}/stream?access_token={token}"
             ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_error(response, StatusCode::UNAUTHORIZED, "unauthenticated").await;
+
+    // Media players without header support use a signed, expiring URL.
+    let response = send(
+        &env.router,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/hosted/tracks/{track_id}/stream-url"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let minted: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    let signed_url = minted["url"].as_str().unwrap().to_string();
+    assert!(signed_url.contains("sig="));
+    assert!(!signed_url.contains(&token));
+    assert!(minted["expires_at_unix_ms"].as_i64().unwrap() > 0);
+
+    let response = send(
+        &env.router,
+        Request::builder()
+            .uri(&signed_url)
             .body(Body::empty())
             .unwrap(),
     )
@@ -981,9 +1010,7 @@ async fn streaming_supports_ranges_head_and_query_token() {
         &env.router,
         Request::builder()
             .method(Method::HEAD)
-            .uri(format!(
-                "/api/v1/hosted/tracks/{track_id}/stream?access_token={token}"
-            ))
+            .uri(&signed_url)
             .body(Body::empty())
             .unwrap(),
     )
@@ -998,19 +1025,31 @@ async fn streaming_supports_ranges_head_and_query_token() {
     );
     assert!(body_bytes(response).await.is_empty());
 
-    let response = send(
-        &env.router,
-        Request::builder()
-            .uri(format!(
-                "/api/v1/hosted/tracks/{track_id}/stream?access_token=not-a-token"
-            ))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_error(response, StatusCode::UNAUTHORIZED, "unauthenticated").await;
+    // Tampering with the signature, expiry or target track is rejected.
+    let tampered_sig = signed_url.replace("sig=", "sig=x");
+    let later = {
+        let exp: u64 = signed_url
+            .split("exp=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        signed_url.replace(&format!("exp={exp}"), &format!("exp={}", exp + 60))
+    };
+    let other_track = upload_track(&env, &token, "other.flac", b"other track bytes").await;
+    let other_id = other_track["id"].as_str().unwrap();
+    let wrong_track = signed_url.replace(track_id.as_str(), other_id);
+    for uri in [tampered_sig, later, wrong_track] {
+        let response = send(
+            &env.router,
+            Request::builder().uri(&uri).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_error(response, StatusCode::UNAUTHORIZED, "unauthenticated").await;
+    }
 
-    // The Authorization header takes precedence over the query parameter.
+    // A header still takes precedence over query parameters.
     let response = send(
         &env.router,
         Request::builder()

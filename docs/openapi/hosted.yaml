@@ -10,9 +10,10 @@ info:
     All JSON representations use snake_case field names matching the
     protobuf contract. Uploads stream the raw audio bytes as the request body
     while metadata is carried in `X-Track-*` headers. Streaming supports a
-    single HTTP `Range` header and media players that cannot set an
-    `Authorization` header may pass `access_token` as a query parameter on
-    the stream endpoint.
+    single HTTP `Range` header. Media players that cannot set an
+    `Authorization` header use a signed, expiring stream URL minted by
+    `POST /api/v1/hosted/tracks/{id}/stream-url`; a full access token is
+    never accepted in the query string.
 
     Every error response uses the same JSON envelope:
     `{"error": {"code": "<snake_case>", "message": "<human message>"}}`.
@@ -238,16 +239,20 @@ paths:
         `416 Range Not Satisfiable` with `Content-Range: bytes */<size>` and
         a JSON error envelope.
 
-        Media players that cannot set an `Authorization` header may pass the
-        access token as `?access_token=<jwt>`. If an `Authorization` header is
-        present it takes precedence over the query parameter.
+        Media players that cannot set an `Authorization` header use the signed
+        URL from `POST /api/v1/hosted/tracks/{id}/stream-url` (`uid`, `exp`,
+        `sig` query parameters). The signature covers the user, the track and
+        the expiry. If an `Authorization` header is present it takes
+        precedence over the query parameters.
       security:
         - bearerAuth: []
-        - accessTokenQuery: []
+        - signedStreamUrl: []
       parameters:
         - $ref: '#/components/parameters/TrackId'
         - $ref: '#/components/parameters/RangeHeader'
-        - $ref: '#/components/parameters/AccessTokenQuery'
+        - $ref: '#/components/parameters/StreamUserId'
+        - $ref: '#/components/parameters/StreamExpires'
+        - $ref: '#/components/parameters/StreamSignature'
       responses:
         '200':
           description: Full track body
@@ -322,11 +327,13 @@ paths:
         and, for range requests, `Content-Range`.
       security:
         - bearerAuth: []
-        - accessTokenQuery: []
+        - signedStreamUrl: []
       parameters:
         - $ref: '#/components/parameters/TrackId'
         - $ref: '#/components/parameters/RangeHeader'
-        - $ref: '#/components/parameters/AccessTokenQuery'
+        - $ref: '#/components/parameters/StreamUserId'
+        - $ref: '#/components/parameters/StreamExpires'
+        - $ref: '#/components/parameters/StreamSignature'
       responses:
         '200':
           description: Full track headers
@@ -361,6 +368,49 @@ paths:
           $ref: '#/components/responses/NotFound'
         '416':
           $ref: '#/components/responses/RangeNotSatisfiable'
+  /api/v1/hosted/tracks/{id}/stream-url:
+    post:
+      operationId: createStreamUrl
+      summary: Mint a signed stream URL
+      description: |
+        Returns a URL for `GET`/`HEAD` on the stream endpoint that needs no
+        `Authorization` header. It works only for this track and this user
+        and expires after `ttl_secs` (default 3600, at most 21600).
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TrackId'
+        - name: ttl_secs
+          in: query
+          required: false
+          description: Lifetime in seconds, 1 to 21600. Defaults to 3600.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 21600
+      responses:
+        '200':
+          description: Signed stream URL
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url, expires_at_unix_ms]
+                properties:
+                  url:
+                    type: string
+                    example: /api/v1/hosted/tracks/6f1c.../stream?uid=...&exp=1767225600&sig=...
+                  expires_at_unix_ms:
+                    type: integer
+                    format: int64
+        '400':
+          $ref: '#/components/responses/InvalidArgument'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /api/v1/hosted/usage:
     get:
       tags: [usage]
@@ -391,11 +441,11 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: 'Access token minted by Kopuzer authentication, sent as `Authorization: Bearer <access_token>`.'
-    accessTokenQuery:
+    signedStreamUrl:
       type: apiKey
       in: query
-      name: access_token
-      description: Access token passed as a query parameter for streaming endpoints only, for media players that cannot set an Authorization header.
+      name: sig
+      description: HMAC signature from `POST /api/v1/hosted/tracks/{id}/stream-url`, sent together with `uid` and `exp`. Valid only for that track and user until `exp`.
   parameters:
     TrackId:
       name: id
@@ -422,11 +472,27 @@ components:
       description: Opaque keyset pagination cursor from a previous list response's `next_page_token`.
       schema:
         type: string
-    AccessTokenQuery:
-      name: access_token
+    StreamUserId:
+      name: uid
       in: query
       required: false
-      description: Access token used when no Authorization header is present.
+      description: User id from a signed stream URL.
+      schema:
+        type: string
+        format: uuid
+    StreamExpires:
+      name: exp
+      in: query
+      required: false
+      description: Expiry of a signed stream URL, Unix seconds.
+      schema:
+        type: integer
+        format: int64
+    StreamSignature:
+      name: sig
+      in: query
+      required: false
+      description: Signature of a signed stream URL (base64url).
       schema:
         type: string
     RangeHeader:

@@ -10,7 +10,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use kopuzer_proto::v1::{LockerTrack, StreamQuality, StreamTrackRequest, UploadTrackMeta};
@@ -20,6 +20,10 @@ use tonic::{Code, Status};
 use crate::auth::{AuthenticatedUser, verify_access_token};
 use crate::grpc::AppState;
 use crate::locker::TrackChunkStream;
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use uuid::Uuid;
 
 /// OpenAPI 3.0.3 description served by `GET /api/v1/hosted/openapi.yaml`.
 pub const HOSTED_OPENAPI_YAML: &str = include_str!("../../../docs/openapi/hosted.yaml");
@@ -238,6 +242,10 @@ pub fn router() -> Router<AppState> {
             "/api/v1/hosted/tracks/{id}/stream",
             get(stream_track_get).head(stream_track_head),
         )
+        .route(
+            "/api/v1/hosted/tracks/{id}/stream-url",
+            post(create_stream_url),
+        )
         .route("/api/v1/hosted/usage", get(get_usage))
 }
 
@@ -249,10 +257,10 @@ async fn api_metadata() -> Json<serde_json::Value> {
         "description": "Versioned JSON/HTTP interface for the Kopuzer music locker.",
         "authentication": {
             "required": false,
-            "notes": "This metadata document and the OpenAPI document are public and require no authentication. Track and usage endpoints require an Authorization: Bearer <access_token> header. The streaming endpoint also accepts access_token as a query parameter for media players that cannot set headers.",
+            "notes": "This metadata document and the OpenAPI document are public and require no authentication. Track and usage endpoints require an Authorization: Bearer <access_token> header. Media players that cannot set headers stream through a signed, expiring URL from POST /api/v1/hosted/tracks/{id}/stream-url; access tokens are never accepted in the query string.",
             "schemes": [
                 "bearer_header",
-                "access_token_query_streaming_only"
+                "signed_stream_url"
             ]
         },
         "capabilities": [
@@ -270,8 +278,9 @@ async fn api_metadata() -> Json<serde_json::Value> {
             { "method": "GET", "path": "/api/v1/hosted/tracks", "auth": true, "description": "List tracks with keyset pagination" },
             { "method": "GET", "path": "/api/v1/hosted/tracks/{id}", "auth": true, "description": "Fetch track metadata" },
             { "method": "DELETE", "path": "/api/v1/hosted/tracks/{id}", "auth": true, "description": "Delete a track" },
-            { "method": "GET", "path": "/api/v1/hosted/tracks/{id}/stream", "auth": true, "auth_query_token": true, "description": "Stream a track, optionally with a single HTTP Range header" },
-            { "method": "HEAD", "path": "/api/v1/hosted/tracks/{id}/stream", "auth": true, "auth_query_token": true, "description": "Stream headers without a body" },
+            { "method": "GET", "path": "/api/v1/hosted/tracks/{id}/stream", "auth": true, "auth_signed_url": true, "description": "Stream a track, optionally with a single HTTP Range header" },
+            { "method": "HEAD", "path": "/api/v1/hosted/tracks/{id}/stream", "auth": true, "auth_signed_url": true, "description": "Stream headers without a body" },
+            { "method": "POST", "path": "/api/v1/hosted/tracks/{id}/stream-url", "auth": true, "description": "Mint a signed, expiring stream URL for players that cannot set headers" },
             { "method": "GET", "path": "/api/v1/hosted/usage", "auth": true, "description": "Locker quota and usage" }
         ],
         "openapi": "/api/v1/hosted/openapi.yaml"
@@ -291,7 +300,7 @@ async fn upload_track(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, ApiError> {
-    let user = authenticate_bearer(&state, &headers, None)?;
+    let user = authenticate_bearer(&state, &headers)?;
     let meta = upload_meta_from_headers(&headers)?;
     let chunks = body.into_data_stream().map(|item| match item {
         Ok(bytes) => Ok(bytes.to_vec()),
@@ -383,7 +392,7 @@ async fn list_tracks(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<HostedTrackList>, ApiError> {
-    let user = authenticate_bearer(&state, &headers, None)?;
+    let user = authenticate_bearer(&state, &headers)?;
     let limit = match params
         .get("limit")
         .map(|raw| raw.trim())
@@ -410,7 +419,7 @@ async fn get_track(
     Path(track_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<HostedTrack>, ApiError> {
-    let user = authenticate_bearer(&state, &headers, None)?;
+    let user = authenticate_bearer(&state, &headers)?;
     let track = state.locker.get_track(user.user_id, &track_id).await?;
     Ok(Json(HostedTrack::from(track)))
 }
@@ -420,7 +429,7 @@ async fn delete_track(
     Path(track_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let user = authenticate_bearer(&state, &headers, None)?;
+    let user = authenticate_bearer(&state, &headers)?;
     state.locker.delete_track(user.user_id, &track_id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -429,7 +438,7 @@ async fn get_usage(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<HostedUsage>, ApiError> {
-    let user = authenticate_bearer(&state, &headers, None)?;
+    let user = authenticate_bearer(&state, &headers)?;
     let usage = state.locker.get_usage(user.user_id).await?;
     Ok(Json(HostedUsage {
         used_bytes: usage.used_bytes,
@@ -482,9 +491,8 @@ async fn build_stream_response(
     headers: &HeaderMap,
     head: bool,
 ) -> Result<Response, ApiError> {
-    let query_token = params.get("access_token").map(String::as_str);
-    let user = authenticate_bearer(state, headers, query_token)?;
-    let track = state.locker.get_track(user.user_id, track_id).await?;
+    let user_id = authenticate_stream(state, headers, params, track_id)?;
+    let track = state.locker.get_track(user_id, track_id).await?;
     let total_size = track.size_bytes;
 
     let range_headers: Vec<&HeaderValue> = headers.get_all(header::RANGE).iter().collect();
@@ -535,7 +543,7 @@ async fn build_stream_response(
     let chunks = state
         .locker
         .stream_track(
-            user.user_id,
+            user_id,
             StreamTrackRequest {
                 track_id: track.id.clone(),
                 offset,
@@ -680,20 +688,144 @@ fn resolve_range(range: ByteRange, size: u64) -> Option<(u64, u64)> {
     }
 }
 
+/// Default and maximum lifetime of a signed stream URL.
+const STREAM_URL_DEFAULT_TTL_SECS: u64 = 3600;
+const STREAM_URL_MAX_TTL_SECS: u64 = 6 * 3600;
+
+/// HMAC-SHA256 over the user, track and expiry, keyed with the JWT secret
+/// under a distinct label, so a signature cannot be reused for another
+/// track, another user, or as an access token.
+fn stream_signature(secret: &str, user_id: Uuid, track_id: Uuid, expires_unix: u64) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(
+        format!("kopuzer-hosted-stream:v1\n{user_id}\n{track_id}\n{expires_unix}").as_bytes(),
+    );
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+}
+
+fn verify_stream_signature(
+    secret: &str,
+    user_id: Uuid,
+    track_id: Uuid,
+    expires_unix: u64,
+    signature: &str,
+) -> bool {
+    let Ok(signature) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(signature) else {
+        return false;
+    };
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(
+        format!("kopuzer-hosted-stream:v1\n{user_id}\n{track_id}\n{expires_unix}").as_bytes(),
+    );
+    mac.verify_slice(&signature).is_ok()
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The stream endpoint takes a bearer header, or for media players that
+/// cannot set headers, a signed URL from `POST .../stream-url` (`uid`, `exp`,
+/// `sig`). A full access token is never accepted in the query string: URLs
+/// end up in browser history and proxy logs, and a leaked one would grant
+/// the whole API instead of one track for a bounded time.
+fn authenticate_stream(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
+    track_id: &str,
+) -> Result<Uuid, ApiError> {
+    if headers.contains_key(header::AUTHORIZATION) || !params.contains_key("sig") {
+        return authenticate_bearer(state, headers).map(|user| user.user_id);
+    }
+    let invalid = || ApiError::unauthenticated("invalid or expired stream signature");
+    let user_id = params
+        .get("uid")
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+        .ok_or_else(invalid)?;
+    let track_uuid = Uuid::parse_str(track_id.trim()).map_err(|_| invalid())?;
+    let expires_unix = params
+        .get("exp")
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let now = now_unix_secs();
+    if expires_unix <= now || expires_unix > now + STREAM_URL_MAX_TTL_SECS {
+        return Err(invalid());
+    }
+    let signature = params.get("sig").map(String::as_str).unwrap_or_default();
+    if !verify_stream_signature(
+        &state.config.jwt.secret,
+        user_id,
+        track_uuid,
+        expires_unix,
+        signature,
+    ) {
+        return Err(invalid());
+    }
+    Ok(user_id)
+}
+
+#[derive(Serialize)]
+struct StreamUrl {
+    url: String,
+    expires_at_unix_ms: i64,
+}
+
+/// Mint a signed, expiring stream URL for one of the caller's tracks.
+/// `?ttl_secs=` picks the lifetime (default 1 hour, at most 6 hours).
+async fn create_stream_url(
+    State(state): State<AppState>,
+    Path(track_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Json<StreamUrl>, ApiError> {
+    let user = authenticate_bearer(&state, &headers)?;
+    let track = state.locker.get_track(user.user_id, &track_id).await?;
+    let track_uuid = Uuid::parse_str(&track.id).map_err(|_| ApiError::internal())?;
+    let ttl = match params.get("ttl_secs") {
+        None => STREAM_URL_DEFAULT_TTL_SECS,
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|ttl| (1..=STREAM_URL_MAX_TTL_SECS).contains(ttl))
+            .ok_or_else(|| {
+                ApiError::invalid_argument(format!(
+                    "ttl_secs must be between 1 and {STREAM_URL_MAX_TTL_SECS}"
+                ))
+            })?,
+    };
+    let expires_unix = now_unix_secs() + ttl;
+    let sig = stream_signature(
+        &state.config.jwt.secret,
+        user.user_id,
+        track_uuid,
+        expires_unix,
+    );
+    Ok(Json(StreamUrl {
+        url: format!(
+            "/api/v1/hosted/tracks/{track_uuid}/stream?uid={}&exp={expires_unix}&sig={sig}",
+            user.user_id
+        ),
+        expires_at_unix_ms: i64::try_from(expires_unix.saturating_mul(1000)).unwrap_or(i64::MAX),
+    }))
+}
+
 fn authenticate_bearer(
     state: &AppState,
     headers: &HeaderMap,
-    query_token: Option<&str>,
 ) -> Result<AuthenticatedUser, ApiError> {
-    let token = extract_token(headers, query_token)?;
+    let token = extract_token(headers)?;
     verify_access_token(&state.config.jwt, token)
         .map_err(|_| ApiError::unauthenticated("invalid or expired access token"))
 }
 
-fn extract_token<'a>(
-    headers: &'a HeaderMap,
-    query_token: Option<&'a str>,
-) -> Result<&'a str, ApiError> {
+fn extract_token(headers: &HeaderMap) -> Result<&str, ApiError> {
     if let Some(value) = headers.get(header::AUTHORIZATION) {
         let raw = value
             .to_str()
@@ -712,10 +844,7 @@ fn extract_token<'a>(
         }
         return Ok(token);
     }
-    match query_token.map(str::trim).filter(|token| !token.is_empty()) {
-        Some(token) => Ok(token),
-        None => Err(ApiError::unauthenticated("missing access token")),
-    }
+    Err(ApiError::unauthenticated("missing access token"))
 }
 
 #[cfg(test)]
@@ -922,45 +1051,60 @@ mod tests {
     }
 
     #[test]
-    fn extracts_bearer_header_and_query_token() {
+    fn extracts_only_bearer_header_tokens() {
         let headers = header_map(&[("authorization", "Bearer header-token")]);
-        assert_eq!(extract_token(&headers, None).unwrap(), "header-token");
-        assert_eq!(
-            extract_token(&headers, Some("query-token")).unwrap(),
-            "header-token"
-        );
-
+        assert_eq!(extract_token(&headers).unwrap(), "header-token");
         let lowercase = header_map(&[("authorization", "bearer lower-token")]);
-        assert_eq!(extract_token(&lowercase, None).unwrap(), "lower-token");
+        assert_eq!(extract_token(&lowercase).unwrap(), "lower-token");
 
-        let empty_headers = HeaderMap::new();
-        assert_eq!(
-            extract_token(&empty_headers, Some("query-token")).unwrap(),
-            "query-token"
-        );
-        let err = extract_token(&empty_headers, None).unwrap_err();
+        let err = extract_token(&HeaderMap::new()).unwrap_err();
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert_eq!(err.code, "unauthenticated");
-        let err = extract_token(&empty_headers, Some("  ")).unwrap_err();
-        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        for bad in ["Basic abc", "Bearer ", "BearerWithoutSpace"] {
+            let headers = header_map(&[("authorization", bad)]);
+            assert_eq!(
+                extract_token(&headers).unwrap_err().status,
+                StatusCode::UNAUTHORIZED,
+                "{bad}"
+            );
+        }
+    }
 
-        let wrong_scheme = header_map(&[("authorization", "Basic abc")]);
-        assert_eq!(
-            extract_token(&wrong_scheme, Some("query-token"))
-                .unwrap_err()
-                .status,
-            StatusCode::UNAUTHORIZED
-        );
-        let missing_token = header_map(&[("authorization", "Bearer ")]);
-        assert_eq!(
-            extract_token(&missing_token, None).unwrap_err().status,
-            StatusCode::UNAUTHORIZED
-        );
-        let malformed = header_map(&[("authorization", "BearerWithoutSpace")]);
-        assert_eq!(
-            extract_token(&malformed, None).unwrap_err().status,
-            StatusCode::UNAUTHORIZED
-        );
+    #[test]
+    fn stream_signatures_bind_user_track_and_expiry() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        let (user, track, exp) = (Uuid::new_v4(), Uuid::new_v4(), 1_900_000_000);
+        let sig = stream_signature(secret, user, track, exp);
+        assert!(verify_stream_signature(secret, user, track, exp, &sig));
+        assert!(!verify_stream_signature(
+            secret,
+            Uuid::new_v4(),
+            track,
+            exp,
+            &sig
+        ));
+        assert!(!verify_stream_signature(
+            secret,
+            user,
+            Uuid::new_v4(),
+            exp,
+            &sig
+        ));
+        assert!(!verify_stream_signature(secret, user, track, exp + 1, &sig));
+        assert!(!verify_stream_signature(
+            "another-secret-another-secret!!",
+            user,
+            track,
+            exp,
+            &sig
+        ));
+        assert!(!verify_stream_signature(
+            secret,
+            user,
+            track,
+            exp,
+            "not base64!"
+        ));
     }
 
     #[test]
@@ -974,12 +1118,7 @@ mod tests {
         let user_id = Uuid::new_v4();
         let (token, _) = mint_access_token(&jwt, user_id, "device-1").unwrap();
         let headers = header_map(&[("authorization", &format!("Bearer {token}"))]);
-        let extracted = extract_token(&headers, None).unwrap();
-        let auth = verify_access_token(&jwt, extracted).unwrap();
-        assert_eq!(auth.user_id, user_id);
-
-        let query_headers = HeaderMap::new();
-        let extracted = extract_token(&query_headers, Some(&token)).unwrap();
+        let extracted = extract_token(&headers).unwrap();
         let auth = verify_access_token(&jwt, extracted).unwrap();
         assert_eq!(auth.user_id, user_id);
         assert!(verify_access_token(&jwt, "not-a-jwt").is_err());

@@ -237,7 +237,8 @@ The Axum HTTP server exposes a versioned JSON/HTTP interface over the same `Lock
 | `GET` | `/api/v1/hosted/tracks` | Bearer JWT | Paginated list (`limit`, `page_token`) returning `tracks` and `next_page_token` |
 | `GET` | `/api/v1/hosted/tracks/{id}` | Bearer JWT | Track metadata (`404` when missing or owned by another user) |
 | `DELETE` | `/api/v1/hosted/tracks/{id}` | Bearer JWT | Delete a track (`204 No Content`, or `404`) |
-| `GET` / `HEAD` | `/api/v1/hosted/tracks/{id}/stream` | Bearer JWT or `?access_token=<jwt>` | Full (`200`) or single byte-range (`206`) streaming; `HEAD` returns headers only |
+| `GET` / `HEAD` | `/api/v1/hosted/tracks/{id}/stream` | Bearer JWT or a signed URL (`uid`, `exp`, `sig`) | Full (`200`) or single byte-range (`206`) streaming; `HEAD` returns headers only |
+| `POST` | `/api/v1/hosted/tracks/{id}/stream-url` | Bearer JWT | Mint a signed stream URL for one track (`?ttl_secs=`, default 3600, max 21600). The HMAC-SHA256 signature, keyed with `JWT_SECRET`, covers user, track and expiry. Full access tokens are never accepted in the query string, since URLs leak into history and proxy logs |
 | `GET` | `/api/v1/hosted/usage` | Bearer JWT | `used_bytes`, `quota_bytes`, and `track_count` |
 
 - **Uploads:** The request body is the raw audio stream mapped into `UploadTrackMeta` from `X-Track-Filename` (default `upload`), `X-Track-Title`, `X-Track-Artist`, `X-Track-Album`, `X-Track-Number`, `X-Track-Explicit`, `Content-Type`, and optional `X-Track-Sha256`. The Axum default body limit is disabled on this route so `LOCKER_MAX_TRACK_BYTES` and the per-user quota apply.
