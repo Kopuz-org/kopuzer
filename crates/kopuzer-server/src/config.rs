@@ -16,6 +16,7 @@ pub struct Config {
     pub passkey: PasskeyConfig,
     pub telemetry: TelemetryConfig,
     pub metadata: MetadataConfig,
+    pub scrobble: ScrobbleConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +96,38 @@ pub struct MetadataConfig {
     pub http_timeout: Duration,
     pub positive_ttl: Duration,
     pub negative_ttl: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScrobbleConfig {
+    /// Spawn the background delivery worker on server startup.
+    pub enabled: bool,
+    pub lastfm_api_key: String,
+    pub lastfm_api_secret: String,
+    pub lastfm_base_url: String,
+    pub listenbrainz_base_url: String,
+    pub retry_base_secs: u64,
+    pub retry_max_secs: u64,
+    pub max_attempts: u32,
+    pub worker_interval_secs: u64,
+    pub batch_size: u32,
+}
+
+impl Default for ScrobbleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            lastfm_api_key: String::new(),
+            lastfm_api_secret: String::new(),
+            lastfm_base_url: "https://ws.audioscrobbler.com/2.0/".to_string(),
+            listenbrainz_base_url: "https://api.listenbrainz.org/1/submit-listens".to_string(),
+            retry_base_secs: 30,
+            retry_max_secs: 6 * 3600,
+            max_attempts: 8,
+            worker_interval_secs: 15,
+            batch_size: 50,
+        }
+    }
 }
 
 impl Config {
@@ -189,6 +222,21 @@ impl Config {
                     7 * 24 * 3600,
                 )),
                 negative_ttl: Duration::from_secs(u64_env("METADATA_NEGATIVE_TTL_SECS", 3600)),
+            },
+            scrobble: ScrobbleConfig {
+                enabled: bool_env("SCROBBLE_RELAY_ENABLED", true),
+                lastfm_api_key: env_or("LASTFM_API_KEY", ""),
+                lastfm_api_secret: env_or("LASTFM_API_SECRET", ""),
+                lastfm_base_url: env_or("LASTFM_BASE_URL", "https://ws.audioscrobbler.com/2.0/"),
+                listenbrainz_base_url: env_or(
+                    "LISTENBRAINZ_BASE_URL",
+                    "https://api.listenbrainz.org/1/submit-listens",
+                ),
+                retry_base_secs: u64_env("SCROBBLE_RETRY_BASE_SECS", 30),
+                retry_max_secs: u64_env("SCROBBLE_RETRY_MAX_SECS", 6 * 3600),
+                max_attempts: u32_env("SCROBBLE_MAX_ATTEMPTS", 8).max(1),
+                worker_interval_secs: u64_env("SCROBBLE_WORKER_INTERVAL_SECS", 15).max(1),
+                batch_size: u32_env("SCROBBLE_BATCH_SIZE", 50).max(1),
             },
         })
     }

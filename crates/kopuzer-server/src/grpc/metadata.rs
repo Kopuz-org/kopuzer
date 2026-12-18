@@ -1458,7 +1458,9 @@ mod tests {
     use uuid::Uuid;
 
     use crate::auth::mint_access_token;
-    use crate::config::{Config, JwtConfig, MetadataConfig, RateLimitConfig, TelemetryConfig};
+    use crate::config::{
+        Config, JwtConfig, MetadataConfig, RateLimitConfig, ScrobbleConfig, TelemetryConfig,
+    };
     use crate::db::Database;
     use crate::db::tests::test_db;
     use crate::redis_store::RedisStore;
@@ -1718,6 +1720,7 @@ mod tests {
                 positive_ttl,
                 negative_ttl,
             },
+            scrobble: ScrobbleConfig::default(),
         };
         let redis = RedisStore::connect(&config.redis_url, config.rate_limit.clone())
             .await
