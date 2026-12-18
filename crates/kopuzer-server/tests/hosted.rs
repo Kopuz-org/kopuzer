@@ -11,13 +11,16 @@ use kopuzer_server::auth::mint_access_token;
 use kopuzer_server::auth::oauth::OAuthVerifier;
 use kopuzer_server::auth::passkey::PasskeyService;
 use kopuzer_server::config::{
-    Config, JwtConfig, LockerConfig, LockerStorageBackend, OAuthConfig, PasskeyConfig,
-    RateLimitConfig, ScrobbleConfig, TelemetryConfig, TranscodeConfig,
+    BackupConfig, Config, FamilyConfig, JwtConfig, LockerConfig, LockerStorageBackend,
+    MetadataConfig, OAuthConfig, PairingConfig, PasskeyConfig, RateLimitConfig, ScrobbleConfig,
+    SelfHostConfig, SocialConfig, StatsConfig, TelemetryConfig, TranscodeConfig,
 };
 use kopuzer_server::db::Database;
+use kopuzer_server::family::FamilyService;
 use kopuzer_server::grpc::AppState;
 use kopuzer_server::locker::Locker;
 use kopuzer_server::redis_store::RedisStore;
+use kopuzer_server::self_host::SelfHostLibrary;
 use kopuzer_server::telemetry::Metrics;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -110,6 +113,22 @@ async fn setup(quota_bytes: u64, max_track_bytes: u64) -> Option<TestEnv> {
         oauth: OAuthConfig::default(),
         passkey: passkey_config.clone(),
         locker: locker_config,
+        family: FamilyConfig::default(),
+        stats: StatsConfig {
+            recap_share_ttl_secs: 3600,
+        },
+        social: SocialConfig {
+            now_playing_ttl_secs: 600,
+            playlist_share_ttl_secs: 90 * 24 * 60 * 60,
+        },
+        pairing: PairingConfig {
+            ttl: Duration::from_secs(120),
+        },
+        backup: BackupConfig {
+            max_bytes: 64 * 1024 * 1024,
+            max_per_device: 5,
+            max_per_user: 20,
+        },
         telemetry: TelemetryConfig {
             otel_enabled: false,
             otlp_endpoint: "http://127.0.0.1:4317".into(),
@@ -117,10 +136,27 @@ async fn setup(quota_bytes: u64, max_track_bytes: u64) -> Option<TestEnv> {
             prometheus_metrics_enabled: false,
             json_logs: false,
         },
+        metadata: MetadataConfig {
+            enabled: false,
+            lrclib_base_url: "https://lrclib.net".into(),
+            coverart_base_url: "https://coverartarchive.org".into(),
+            musicbrainz_base_url: "https://musicbrainz.org".into(),
+            user_agent: "kopuzer-hosted-test".into(),
+            http_timeout: Duration::from_secs(10),
+            positive_ttl: Duration::from_secs(3600),
+            negative_ttl: Duration::from_secs(300),
+        },
+        self_host: SelfHostConfig::default(),
+        web_player_enabled: true,
+        web_player_allowed_origins: vec!["*".into()],
         scrobble: ScrobbleConfig::default(),
     };
     let oauth = OAuthVerifier::new(OAuthConfig::default()).expect("oauth");
     let passkeys = PasskeyService::new(&passkey_config).expect("passkeys");
+    let library = Arc::new(
+        SelfHostLibrary::from_config(&config.self_host).expect("hosted test self-host library"),
+    );
+    let family = FamilyService::new(db.clone(), locker.clone(), config.family.clone());
     let state = AppState {
         config: Arc::new(config),
         db: db.clone(),
@@ -128,7 +164,9 @@ async fn setup(quota_bytes: u64, max_track_bytes: u64) -> Option<TestEnv> {
         oauth,
         passkeys,
         locker,
+        family,
         metrics,
+        library,
     };
     let router = kopuzer_server::http::router(state);
     Some(TestEnv {
