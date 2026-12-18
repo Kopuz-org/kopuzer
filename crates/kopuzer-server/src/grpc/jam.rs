@@ -4,9 +4,10 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use kopuzer_proto::v1::jam_service_server::JamService;
 use kopuzer_proto::v1::{
-    CreateRoomRequest, GetRoomRequest, JamClientFrame, JamClockPong, JamControlPolicy, JamMember,
-    JamPlaybackState, JamRoom, JamServerFrame, JamTrack, JoinRoomRequest, LeaveRoomRequest,
-    LeaveRoomResponse, jam_client_frame, jam_server_frame,
+    CreateRoomRequest, GetRoomRequest, JamClientFrame, JamClockPong, JamControlPolicy, JamFrameAck,
+    JamMember, JamPlaybackState, JamRoom, JamServerFrame, JamTrack, JoinRoomRequest,
+    LeaveRoomRequest, LeaveRoomResponse, SendJamFrameRequest, WatchJamRoomRequest,
+    jam_client_frame, jam_server_frame,
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,18 @@ enum JamBroadcast {
     MemberLeft {
         user_id: String,
     },
+    ClockPong {
+        client_sent_ms: i64,
+        server_received_ms: i64,
+        server_sent_ms: i64,
+    },
+}
+
+enum FrameEffect {
+    Ignored,
+    ClockPong(JamClockPong),
+    Error(String),
+    RoomGone,
 }
 
 #[derive(Clone)]
@@ -76,9 +89,171 @@ fn presence_to_proto(p: JamPresence) -> JamMember {
     }
 }
 
+async fn publish_playback_state(
+    state: &AppState,
+    channel: &str,
+    jam_state: StoredJamState,
+) -> FrameEffect {
+    if let Ok(json) = serde_json::to_string(&JamBroadcast::PlaybackUpdated { state: jam_state })
+        && let Err(error) = state.redis.publish(channel, &json).await
+    {
+        tracing::warn!(%error, "failed to publish jam playback update");
+    }
+    FrameEffect::Ignored
+}
+
+async fn apply_client_frame(
+    state: &AppState,
+    room_id: Uuid,
+    user_id: &str,
+    user_display_name: &str,
+    is_host: bool,
+    channel: &str,
+    payload: Option<jam_client_frame::Payload>,
+) -> FrameEffect {
+    match payload {
+        Some(jam_client_frame::Payload::ClockPing(ping)) => {
+            let received = Utc::now().timestamp_millis();
+            FrameEffect::ClockPong(JamClockPong {
+                client_sent_ms: ping.client_sent_ms,
+                server_received_ms: received,
+                server_sent_ms: Utc::now().timestamp_millis(),
+            })
+        }
+        Some(jam_client_frame::Payload::SetPlayback(cmd)) => {
+            let Ok(Some(current_room)) = state.db.get_jam_room_by_id(room_id).await else {
+                return FrameEffect::RoomGone;
+            };
+            let policy = JamControlPolicy::try_from(i32::from(current_room.policy))
+                .unwrap_or(JamControlPolicy::HostTransportSharedQueue);
+            let allowed = is_host || policy == JamControlPolicy::Everyone;
+            if !allowed {
+                return FrameEffect::Error("only the Jam host can control playback".to_string());
+            }
+            let mut jam_state: StoredJamState =
+                serde_json::from_value(current_room.state_json).unwrap_or_default();
+            jam_state.rev += 1;
+            jam_state.current_index = cmd.current_index;
+            jam_state.playing = cmd.playing;
+            jam_state.anchor_server_ms = Utc::now().timestamp_millis();
+            jam_state.anchor_position_ms = cmd.position_ms;
+            if state
+                .db
+                .update_jam_room_state(room_id, &jam_state)
+                .await
+                .is_ok()
+            {
+                publish_playback_state(state, channel, jam_state).await
+            } else {
+                FrameEffect::Error("failed to update Jam playback state".to_string())
+            }
+        }
+        Some(jam_client_frame::Payload::Enqueue(enq)) => {
+            let Ok(Some(current_room)) = state.db.get_jam_room_by_id(room_id).await else {
+                return FrameEffect::RoomGone;
+            };
+            let policy = JamControlPolicy::try_from(i32::from(current_room.policy))
+                .unwrap_or(JamControlPolicy::HostTransportSharedQueue);
+            let allowed = is_host || policy != JamControlPolicy::HostOnly;
+            if !allowed {
+                return FrameEffect::Error("only the Jam host can add tracks".to_string());
+            }
+            let mut jam_state: StoredJamState =
+                serde_json::from_value(current_room.state_json).unwrap_or_default();
+            let added: Vec<StoredJamTrack> = enq
+                .tracks
+                .into_iter()
+                .map(|t| proto_to_stored_track(t, user_id, user_display_name))
+                .collect();
+            if enq.play_next && !jam_state.queue.is_empty() {
+                let insert_at = ((jam_state.current_index as usize) + 1).min(jam_state.queue.len());
+                jam_state.queue.splice(insert_at..insert_at, added);
+            } else {
+                jam_state.queue.extend(added);
+            }
+            jam_state.rev += 1;
+            if state
+                .db
+                .update_jam_room_state(room_id, &jam_state)
+                .await
+                .is_ok()
+            {
+                publish_playback_state(state, channel, jam_state).await
+            } else {
+                FrameEffect::Error("failed to update Jam queue".to_string())
+            }
+        }
+        Some(jam_client_frame::Payload::RemoveTrack(rem)) => {
+            let Ok(Some(current_room)) = state.db.get_jam_room_by_id(room_id).await else {
+                return FrameEffect::RoomGone;
+            };
+            let policy = JamControlPolicy::try_from(i32::from(current_room.policy))
+                .unwrap_or(JamControlPolicy::HostTransportSharedQueue);
+            let allowed = is_host || policy == JamControlPolicy::Everyone;
+            if !allowed {
+                return FrameEffect::Error(
+                    "not allowed to remove tracks from this Jam".to_string(),
+                );
+            }
+            let mut jam_state: StoredJamState =
+                serde_json::from_value(current_room.state_json).unwrap_or_default();
+            jam_state.queue.retain(|t| t.entry_id != rem.entry_id);
+            jam_state.rev += 1;
+            if state
+                .db
+                .update_jam_room_state(room_id, &jam_state)
+                .await
+                .is_ok()
+            {
+                publish_playback_state(state, channel, jam_state).await
+            } else {
+                FrameEffect::Error("failed to update Jam queue".to_string())
+            }
+        }
+        Some(jam_client_frame::Payload::Hello(_)) | None => FrameEffect::Ignored,
+    }
+}
+
+fn broadcast_to_server_frame(event: JamBroadcast) -> JamServerFrame {
+    let payload = match event {
+        JamBroadcast::PlaybackUpdated { state } => {
+            jam_server_frame::Payload::PlaybackUpdated(stored_state_to_proto(state))
+        }
+        JamBroadcast::MemberJoined {
+            user_id,
+            display_name,
+            device_id,
+            is_host,
+            joined_at_unix_ms,
+        } => jam_server_frame::Payload::MemberJoined(JamMember {
+            user_id,
+            display_name,
+            device_id,
+            is_host,
+            joined_at_unix_ms,
+        }),
+        JamBroadcast::MemberLeft { user_id } => {
+            jam_server_frame::Payload::MemberLeftUserId(user_id)
+        }
+        JamBroadcast::ClockPong {
+            client_sent_ms,
+            server_received_ms,
+            server_sent_ms,
+        } => jam_server_frame::Payload::ClockPong(JamClockPong {
+            client_sent_ms,
+            server_received_ms,
+            server_sent_ms,
+        }),
+    };
+    JamServerFrame {
+        payload: Some(payload),
+    }
+}
+
 #[tonic::async_trait]
 impl JamService for JamGrpc {
     type JamStreamStream = Pin<Box<dyn Stream<Item = Result<JamServerFrame, Status>> + Send>>;
+    type WatchJamRoomStream = Pin<Box<dyn Stream<Item = Result<JamServerFrame, Status>> + Send>>;
 
     #[tracing::instrument(skip(self, request))]
     async fn create_room(
@@ -250,6 +425,8 @@ impl JamService for JamGrpc {
             };
             let is_host = room.host_user_id == auth.user_id;
             let channel = jam_room_channel(&room_id.to_string());
+            let user_id = user.id.to_string();
+            let display_name = user.display_name.clone();
 
             let mut pubsub = match state.redis.open_pubsub().await {
                 Ok(ps) => ps,
@@ -267,8 +444,8 @@ impl JamService for JamGrpc {
             let joined_at = Utc::now().timestamp_millis();
             let room_key = room_id.to_string();
             let presence = JamPresence {
-                user_id: user.id.to_string(),
-                display_name: user.display_name.clone(),
+                user_id: user_id.clone(),
+                display_name: display_name.clone(),
                 device_id: device_id.clone(),
                 is_host,
                 joined_at_unix_ms: joined_at,
@@ -299,8 +476,8 @@ impl JamService for JamGrpc {
             }
 
             if let Ok(json) = serde_json::to_string(&JamBroadcast::MemberJoined {
-                user_id: user.id.to_string(),
-                display_name: user.display_name.clone(),
+                user_id: user_id.clone(),
+                display_name: display_name.clone(),
                 device_id: device_id.clone(),
                 is_host,
                 joined_at_unix_ms: joined_at,
@@ -312,98 +489,30 @@ impl JamService for JamGrpc {
                 tokio::select! {
                     incoming = inbound.next() => {
                         match incoming {
-                            Some(Ok(frame)) => match frame.payload {
-                                Some(jam_client_frame::Payload::ClockPing(ping)) => {
-                                    let received = Utc::now().timestamp_millis();
-                                    let pong = JamServerFrame {
-                                        payload: Some(jam_server_frame::Payload::ClockPong(JamClockPong {
-                                            client_sent_ms: ping.client_sent_ms,
-                                            server_received_ms: received,
-                                            server_sent_ms: Utc::now().timestamp_millis(),
-                                        })),
+                            Some(Ok(frame)) => match apply_client_frame(
+                                &state,
+                                room_id,
+                                &user_id,
+                                &display_name,
+                                is_host,
+                                &channel,
+                                frame.payload,
+                            ).await {
+                                FrameEffect::ClockPong(pong) => {
+                                    let frame = JamServerFrame {
+                                        payload: Some(jam_server_frame::Payload::ClockPong(pong)),
                                     };
-                                    if tx.send(Ok(pong)).await.is_err() {
+                                    if tx.send(Ok(frame)).await.is_err() {
                                         break;
                                     }
                                 }
-                                Some(jam_client_frame::Payload::SetPlayback(cmd)) => {
-                                    let Ok(Some(current_room)) = state.db.get_jam_room_by_id(room_id).await else {
+                                FrameEffect::Error(msg) => {
+                                    if tx.send(Ok(error_frame(&msg))).await.is_err() {
                                         break;
-                                    };
-                                    let policy = JamControlPolicy::try_from(i32::from(current_room.policy))
-                                        .unwrap_or(JamControlPolicy::HostTransportSharedQueue);
-                                    let allowed = is_host || policy == JamControlPolicy::Everyone;
-                                    if !allowed {
-                                        let _ = tx.send(Ok(error_frame("only the Jam host can control playback"))).await;
-                                        continue;
-                                    }
-                                    let mut jam_state: StoredJamState =
-                                        serde_json::from_value(current_room.state_json).unwrap_or_default();
-                                    jam_state.rev += 1;
-                                    jam_state.current_index = cmd.current_index;
-                                    jam_state.playing = cmd.playing;
-                                    jam_state.anchor_server_ms = Utc::now().timestamp_millis();
-                                    jam_state.anchor_position_ms = cmd.position_ms;
-                                    if state.db.update_jam_room_state(room_id, &jam_state).await.is_ok()
-                                        && let Ok(json) = serde_json::to_string(&JamBroadcast::PlaybackUpdated { state: jam_state })
-                                    {
-                                        let _ = state.redis.publish(&channel, &json).await;
                                     }
                                 }
-                                Some(jam_client_frame::Payload::Enqueue(enq)) => {
-                                    let Ok(Some(current_room)) = state.db.get_jam_room_by_id(room_id).await else {
-                                        break;
-                                    };
-                                    let policy = JamControlPolicy::try_from(i32::from(current_room.policy))
-                                        .unwrap_or(JamControlPolicy::HostTransportSharedQueue);
-                                    let allowed = is_host || policy != JamControlPolicy::HostOnly;
-                                    if !allowed {
-                                        let _ = tx.send(Ok(error_frame("only the Jam host can add tracks"))).await;
-                                        continue;
-                                    }
-                                    let mut jam_state: StoredJamState =
-                                        serde_json::from_value(current_room.state_json).unwrap_or_default();
-                                    let added: Vec<StoredJamTrack> = enq
-                                        .tracks
-                                        .into_iter()
-                                        .map(|t| proto_to_stored_track(t, &user.id.to_string(), &user.display_name))
-                                        .collect();
-                                    if enq.play_next && !jam_state.queue.is_empty() {
-                                        let insert_at = ((jam_state.current_index as usize) + 1)
-                                            .min(jam_state.queue.len());
-                                        jam_state.queue.splice(insert_at..insert_at, added);
-                                    } else {
-                                        jam_state.queue.extend(added);
-                                    }
-                                    jam_state.rev += 1;
-                                    if state.db.update_jam_room_state(room_id, &jam_state).await.is_ok()
-                                        && let Ok(json) = serde_json::to_string(&JamBroadcast::PlaybackUpdated { state: jam_state })
-                                    {
-                                        let _ = state.redis.publish(&channel, &json).await;
-                                    }
-                                }
-                                Some(jam_client_frame::Payload::RemoveTrack(rem)) => {
-                                    let Ok(Some(current_room)) = state.db.get_jam_room_by_id(room_id).await else {
-                                        break;
-                                    };
-                                    let policy = JamControlPolicy::try_from(i32::from(current_room.policy))
-                                        .unwrap_or(JamControlPolicy::HostTransportSharedQueue);
-                                    let allowed = is_host || policy == JamControlPolicy::Everyone;
-                                    if !allowed {
-                                        let _ = tx.send(Ok(error_frame("not allowed to remove tracks from this Jam"))).await;
-                                        continue;
-                                    }
-                                    let mut jam_state: StoredJamState =
-                                        serde_json::from_value(current_room.state_json).unwrap_or_default();
-                                    jam_state.queue.retain(|t| t.entry_id != rem.entry_id);
-                                    jam_state.rev += 1;
-                                    if state.db.update_jam_room_state(room_id, &jam_state).await.is_ok()
-                                        && let Ok(json) = serde_json::to_string(&JamBroadcast::PlaybackUpdated { state: jam_state })
-                                    {
-                                        let _ = state.redis.publish(&channel, &json).await;
-                                    }
-                                }
-                                Some(jam_client_frame::Payload::Hello(_)) | None => {}
+                                FrameEffect::RoomGone => break,
+                                FrameEffect::Ignored => {}
                             },
                             Some(Err(_)) | None => break,
                         }
@@ -412,32 +521,7 @@ impl JamService for JamGrpc {
                         let Some(msg) = msg else { break };
                         let Ok(raw) = msg.get_payload::<String>() else { continue };
                         let Ok(event) = serde_json::from_str::<JamBroadcast>(&raw) else { continue };
-                        let frame = match event {
-                            JamBroadcast::PlaybackUpdated { state } => JamServerFrame {
-                                payload: Some(jam_server_frame::Payload::PlaybackUpdated(
-                                    stored_state_to_proto(state),
-                                )),
-                            },
-                            JamBroadcast::MemberJoined {
-                                user_id,
-                                display_name,
-                                device_id,
-                                is_host,
-                                joined_at_unix_ms,
-                            } => JamServerFrame {
-                                payload: Some(jam_server_frame::Payload::MemberJoined(JamMember {
-                                    user_id,
-                                    display_name,
-                                    device_id,
-                                    is_host,
-                                    joined_at_unix_ms,
-                                })),
-                            },
-                            JamBroadcast::MemberLeft { user_id } => JamServerFrame {
-                                payload: Some(jam_server_frame::Payload::MemberLeftUserId(user_id)),
-                            },
-                        };
-                        if tx.send(Ok(frame)).await.is_err() {
+                        if tx.send(Ok(broadcast_to_server_frame(event))).await.is_err() {
                             break;
                         }
                     }
@@ -449,7 +533,216 @@ impl JamService for JamGrpc {
                 tracing::warn!(%error, %room_id, "failed to remove jam member");
             }
             if let Ok(json) = serde_json::to_string(&JamBroadcast::MemberLeft {
-                user_id: user.id.to_string(),
+                user_id: user_id.clone(),
+            }) {
+                let _ = state.redis.publish(&channel, &json).await;
+            }
+        });
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    #[tracing::instrument(skip(self, request))]
+    async fn send_jam_frame(
+        &self,
+        request: Request<SendJamFrameRequest>,
+    ) -> Result<Response<JamFrameAck>, Status> {
+        let auth = self.state.authenticate(&request)?;
+        let req = request.into_inner();
+        let room_id = Uuid::parse_str(req.room_id.trim())
+            .map_err(|_| Status::invalid_argument("invalid room_id"))?;
+        let user = self
+            .state
+            .db
+            .find_user_by_id(auth.user_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found("user not found"))?;
+        let room = self
+            .state
+            .db
+            .get_jam_room_by_id(room_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found("jam room not found"))?;
+        let Some(frame) = req.frame else {
+            return Ok(Response::new(JamFrameAck {
+                accepted: false,
+                error: "missing Jam frame".to_string(),
+            }));
+        };
+        let device_id = if req.device_id.trim().is_empty() {
+            auth.device_id
+        } else {
+            req.device_id.trim().to_string()
+        };
+        let is_host = room.host_user_id == auth.user_id;
+        let channel = jam_room_channel(&room_id.to_string());
+        let user_id = user.id.to_string();
+        let effect = apply_client_frame(
+            &self.state,
+            room_id,
+            &user_id,
+            &user.display_name,
+            is_host,
+            &channel,
+            frame.payload,
+        )
+        .await;
+        let ack = match effect {
+            FrameEffect::Ignored => JamFrameAck {
+                accepted: true,
+                error: String::new(),
+            },
+            FrameEffect::Error(error) => JamFrameAck {
+                accepted: false,
+                error,
+            },
+            FrameEffect::RoomGone => JamFrameAck {
+                accepted: false,
+                error: "jam room not found".to_string(),
+            },
+            FrameEffect::ClockPong(pong) => {
+                let broadcast = JamBroadcast::ClockPong {
+                    client_sent_ms: pong.client_sent_ms,
+                    server_received_ms: pong.server_received_ms,
+                    server_sent_ms: pong.server_sent_ms,
+                };
+                let json = serde_json::to_string(&broadcast)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                self.state
+                    .redis
+                    .publish(&channel, &json)
+                    .await
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                JamFrameAck {
+                    accepted: true,
+                    error: String::new(),
+                }
+            }
+        };
+        tracing::debug!(
+            %room_id,
+            %device_id,
+            accepted = ack.accepted,
+            "processed unary Jam frame"
+        );
+        Ok(Response::new(ack))
+    }
+
+    #[tracing::instrument(skip(self, request))]
+    async fn watch_jam_room(
+        &self,
+        request: Request<WatchJamRoomRequest>,
+    ) -> Result<Response<Self::WatchJamRoomStream>, Status> {
+        let auth = self.state.authenticate(&request)?;
+        let req = request.into_inner();
+        let room_id = Uuid::parse_str(req.room_id.trim())
+            .map_err(|_| Status::invalid_argument("invalid room_id"))?;
+        let user = self
+            .state
+            .db
+            .find_user_by_id(auth.user_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found("user not found"))?;
+        let room = self
+            .state
+            .db
+            .get_jam_room_by_id(room_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found("jam room not found"))?;
+        let device_id = if req.device_id.trim().is_empty() {
+            auth.device_id
+        } else {
+            req.device_id.trim().to_string()
+        };
+
+        let state = self.state.clone();
+        let (tx, rx) = mpsc::channel::<Result<JamServerFrame, Status>>(128);
+        tokio::spawn(async move {
+            let is_host = room.host_user_id == auth.user_id;
+            let channel = jam_room_channel(&room_id.to_string());
+            let user_id = user.id.to_string();
+            let display_name = user.display_name.clone();
+
+            let mut pubsub = match state.redis.open_pubsub().await {
+                Ok(ps) => ps,
+                Err(error) => {
+                    tracing::error!(%error, "failed to open Redis pubsub for jam watcher");
+                    return;
+                }
+            };
+            if pubsub.subscribe(&channel).await.is_err() {
+                return;
+            }
+            let mut pubsub_stream = pubsub.into_on_message();
+            state.metrics.active_jam_members.inc();
+
+            let joined_at = Utc::now().timestamp_millis();
+            let room_key = room_id.to_string();
+            let presence = JamPresence {
+                user_id: user_id.clone(),
+                display_name: display_name.clone(),
+                device_id: device_id.clone(),
+                is_host,
+                joined_at_unix_ms: joined_at,
+            };
+            let mut members = match state.redis.add_jam_member(&room_key, &presence).await {
+                Ok(()) => load_members(&state, room_id).await,
+                Err(error) => {
+                    tracing::warn!(%error, %room_id, "failed to register jam watcher");
+                    Vec::new()
+                }
+            };
+            if !members.iter().any(|m| m.device_id == device_id) {
+                members.push(presence_to_proto(presence));
+            }
+            if tx
+                .send(Ok(JamServerFrame {
+                    payload: Some(jam_server_frame::Payload::RoomSnapshot(room_row_to_proto(
+                        &room, members,
+                    ))),
+                }))
+                .await
+                .is_err()
+            {
+                state.metrics.active_jam_members.dec();
+                let _ = state.redis.remove_jam_member(&room_key, &device_id).await;
+                return;
+            }
+
+            if let Ok(json) = serde_json::to_string(&JamBroadcast::MemberJoined {
+                user_id: user_id.clone(),
+                display_name: display_name.clone(),
+                device_id: device_id.clone(),
+                is_host,
+                joined_at_unix_ms: joined_at,
+            }) {
+                let _ = state.redis.publish(&channel, &json).await;
+            }
+
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    msg = pubsub_stream.next() => {
+                        let Some(msg) = msg else { break };
+                        let Ok(raw) = msg.get_payload::<String>() else { continue };
+                        let Ok(event) = serde_json::from_str::<JamBroadcast>(&raw) else { continue };
+                        if tx.send(Ok(broadcast_to_server_frame(event))).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            state.metrics.active_jam_members.dec();
+            if let Err(error) = state.redis.remove_jam_member(&room_key, &device_id).await {
+                tracing::warn!(%error, %room_id, "failed to remove jam watcher");
+            }
+            if let Ok(json) = serde_json::to_string(&JamBroadcast::MemberLeft {
+                user_id: user_id.clone(),
             }) {
                 let _ = state.redis.publish(&channel, &json).await;
             }
@@ -532,5 +825,352 @@ fn room_row_to_proto(row: &JamRoomRow, members: Vec<JamMember>) -> JamRoom {
         playback: Some(stored_state_to_proto(playback)),
         members,
         created_at_unix_ms: row.created_at.timestamp_millis(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use kopuzer_proto::v1::{JamClockPing, JamSetPlayback};
+    use tonic::metadata::MetadataValue;
+
+    use crate::auth::mint_access_token;
+    use crate::auth::oauth::OAuthVerifier;
+    use crate::auth::passkey::PasskeyService;
+    use crate::config::{
+        Config, JwtConfig, OAuthConfig, PasskeyConfig, RateLimitConfig, TelemetryConfig,
+    };
+    use crate::db::tests::{test_db, test_user};
+    use crate::redis_store::RedisStore;
+    use crate::telemetry::Metrics;
+
+    async fn test_state() -> Option<AppState> {
+        let db = test_db().await?;
+        let redis_url = std::env::var("KOPUZER_TEST_REDIS_URL").ok()?;
+        let rate_limit = RateLimitConfig {
+            max_login_attempts: 3,
+            cooldown_secs: 3600,
+        };
+        let redis = RedisStore::connect(&redis_url, rate_limit.clone())
+            .await
+            .ok()?;
+        let passkey = PasskeyConfig {
+            enabled: false,
+            rp_id: "localhost".into(),
+            rp_origin: "http://localhost:8080".into(),
+            rp_name: "Kopuz".into(),
+        };
+        let config = Config {
+            grpc_addr: "127.0.0.1:50051".parse::<SocketAddr>().ok()?,
+            http_addr: "127.0.0.1:8080".parse::<SocketAddr>().ok()?,
+            database_url: String::new(),
+            redis_url: redis_url.clone(),
+            trust_proxy_headers: false,
+            jwt: JwtConfig {
+                secret: "test-secret-that-is-at-least-32-characters-long".into(),
+                issuer: "kopuzer-test".into(),
+                access_ttl: Duration::from_secs(900),
+                refresh_ttl: Duration::from_secs(3600),
+            },
+            rate_limit,
+            oauth: OAuthConfig::default(),
+            passkey: passkey.clone(),
+            telemetry: TelemetryConfig {
+                otel_enabled: false,
+                otlp_endpoint: String::new(),
+                service_name: "kopuzer-test".into(),
+                prometheus_metrics_enabled: false,
+                json_logs: false,
+            },
+            web_player_enabled: true,
+            web_player_allowed_origins: vec!["*".into()],
+        };
+        Some(AppState {
+            config: Arc::new(config),
+            db,
+            redis,
+            oauth: OAuthVerifier::new(OAuthConfig::default()).ok()?,
+            passkeys: PasskeyService::new(&passkey).ok()?,
+            metrics: Arc::new(Metrics::new().ok()?),
+        })
+    }
+
+    fn token_for(state: &AppState, user_id: Uuid, device_id: &str) -> String {
+        mint_access_token(&state.config.jwt, user_id, device_id)
+            .expect("mint test token")
+            .0
+    }
+
+    fn authed<T>(message: T, token: &str) -> Request<T> {
+        let mut req = Request::new(message);
+        req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {token}")).expect("auth metadata"),
+        );
+        req
+    }
+
+    async fn create_room(state: &AppState, host: Uuid, policy: JamControlPolicy) -> JamRoomRow {
+        let code = Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(6)
+            .collect::<String>()
+            .to_uppercase();
+        state
+            .db
+            .create_jam_room(
+                host,
+                &code,
+                "Test Jam",
+                policy as i16,
+                &StoredJamState::default(),
+            )
+            .await
+            .expect("create jam room")
+    }
+
+    fn playback_frame(playing: bool, position_ms: u64) -> JamClientFrame {
+        JamClientFrame {
+            payload: Some(jam_client_frame::Payload::SetPlayback(JamSetPlayback {
+                current_index: 0,
+                playing,
+                position_ms,
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn jam_web_rpcs_require_auth_and_validate_requests() {
+        let Some(state) = test_state().await else {
+            return;
+        };
+        let grpc = JamGrpc::new(state.clone());
+
+        let err = grpc
+            .send_jam_frame(Request::new(SendJamFrameRequest {
+                room_id: "bad".into(),
+                device_id: String::new(),
+                frame: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        let err = match grpc
+            .watch_jam_room(Request::new(WatchJamRoomRequest {
+                room_id: "bad".into(),
+                device_id: String::new(),
+            }))
+            .await
+        {
+            Ok(_) => panic!("expected unauthenticated watch request"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        let user = test_user(&state.db).await;
+        let token = token_for(&state, user, "web-device");
+
+        let err = grpc
+            .send_jam_frame(authed(
+                SendJamFrameRequest {
+                    room_id: "not-a-uuid".into(),
+                    device_id: "web-device".into(),
+                    frame: None,
+                },
+                &token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let err = grpc
+            .send_jam_frame(authed(
+                SendJamFrameRequest {
+                    room_id: Uuid::new_v4().to_string(),
+                    device_id: "web-device".into(),
+                    frame: None,
+                },
+                &token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let room = create_room(&state, user, JamControlPolicy::HostTransportSharedQueue).await;
+        let ack = grpc
+            .send_jam_frame(authed(
+                SendJamFrameRequest {
+                    room_id: room.id.to_string(),
+                    device_id: "web-device".into(),
+                    frame: None,
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!ack.accepted);
+        assert_eq!(ack.error, "missing Jam frame");
+    }
+
+    #[tokio::test]
+    async fn send_jam_frame_enforces_room_policy() {
+        let Some(state) = test_state().await else {
+            return;
+        };
+        let host = test_user(&state.db).await;
+        let member = test_user(&state.db).await;
+        let host_token = token_for(&state, host, "web-host");
+        let member_token = token_for(&state, member, "web-member");
+        let room = create_room(&state, host, JamControlPolicy::HostOnly).await;
+        let grpc = JamGrpc::new(state.clone());
+
+        let host_ack = grpc
+            .send_jam_frame(authed(
+                SendJamFrameRequest {
+                    room_id: room.id.to_string(),
+                    device_id: "web-host".into(),
+                    frame: Some(playback_frame(true, 1500)),
+                },
+                &host_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(host_ack.accepted, "host frame error: {}", host_ack.error);
+        let stored = state.db.get_jam_room_by_id(room.id).await.unwrap().unwrap();
+        let playback: StoredJamState = serde_json::from_value(stored.state_json).unwrap();
+        assert!(playback.playing);
+        assert_eq!(playback.anchor_position_ms, 1500);
+
+        let member_ack = grpc
+            .send_jam_frame(authed(
+                SendJamFrameRequest {
+                    room_id: room.id.to_string(),
+                    device_id: "web-member".into(),
+                    frame: Some(playback_frame(false, 0)),
+                },
+                &member_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!member_ack.accepted);
+        assert_eq!(member_ack.error, "only the Jam host can control playback");
+
+        let enqueue_ack = grpc
+            .send_jam_frame(authed(
+                SendJamFrameRequest {
+                    room_id: room.id.to_string(),
+                    device_id: "web-member".into(),
+                    frame: Some(JamClientFrame {
+                        payload: Some(jam_client_frame::Payload::Enqueue(
+                            kopuzer_proto::v1::JamEnqueue {
+                                tracks: vec![JamTrack {
+                                    entry_id: String::new(),
+                                    title: "Song".into(),
+                                    artist: "Artist".into(),
+                                    album: String::new(),
+                                    duration_ms: 1000,
+                                    musicbrainz_recording_id: String::new(),
+                                    isrc: String::new(),
+                                    source_hints: std::collections::HashMap::new(),
+                                    added_by_user_id: String::new(),
+                                    added_by_name: String::new(),
+                                }],
+                                play_next: false,
+                            },
+                        )),
+                    }),
+                },
+                &member_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!enqueue_ack.accepted);
+        assert_eq!(enqueue_ack.error, "only the Jam host can add tracks");
+    }
+
+    #[tokio::test]
+    async fn watch_jam_room_streams_snapshot_and_clock_pongs() {
+        let Some(state) = test_state().await else {
+            return;
+        };
+        let host = test_user(&state.db).await;
+        let member = test_user(&state.db).await;
+        let host_token = token_for(&state, host, "web-host");
+        let member_token = token_for(&state, member, "web-member");
+        let room = create_room(&state, host, JamControlPolicy::Everyone).await;
+        let grpc = JamGrpc::new(state.clone());
+
+        let mut stream = grpc
+            .watch_jam_room(authed(
+                WatchJamRoomRequest {
+                    room_id: room.id.to_string(),
+                    device_id: "web-host".into(),
+                },
+                &host_token,
+            ))
+            .await
+            .expect("watch jam room")
+            .into_inner();
+
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("snapshot timeout")
+            .expect("snapshot stream ended")
+            .expect("snapshot error");
+        match first.payload {
+            Some(jam_server_frame::Payload::RoomSnapshot(snapshot)) => {
+                assert_eq!(snapshot.room_id, room.id.to_string());
+                assert!(snapshot.members.iter().any(|m| m.device_id == "web-host"));
+            }
+            other => panic!("expected room snapshot, got {other:?}"),
+        }
+
+        let sent = Utc::now().timestamp_millis();
+        let ack = grpc
+            .send_jam_frame(authed(
+                SendJamFrameRequest {
+                    room_id: room.id.to_string(),
+                    device_id: "web-member".into(),
+                    frame: Some(JamClientFrame {
+                        payload: Some(jam_client_frame::Payload::ClockPing(JamClockPing {
+                            client_sent_ms: sent,
+                        })),
+                    }),
+                },
+                &member_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ack.accepted, "clock ping error: {}", ack.error);
+
+        let mut saw_pong = false;
+        for _ in 0..6 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("pong timeout")
+                .expect("pong stream ended")
+                .expect("pong error");
+            if let Some(jam_server_frame::Payload::ClockPong(pong)) = frame.payload
+                && pong.client_sent_ms == sent
+            {
+                assert!(pong.server_received_ms >= sent);
+                saw_pong = true;
+                break;
+            }
+        }
+        assert!(saw_pong, "watcher did not receive clock pong");
+        drop(stream);
     }
 }

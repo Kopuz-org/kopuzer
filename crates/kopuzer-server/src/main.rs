@@ -1,12 +1,17 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use axum::http::Method;
+use axum::http::header::{self, HeaderName, HeaderValue};
 use kopuzer_proto::FILE_DESCRIPTOR_SET;
 use kopuzer_proto::v1::auth_service_server::AuthServiceServer;
 use kopuzer_proto::v1::jam_service_server::JamServiceServer;
 use kopuzer_proto::v1::remote_control_service_server::RemoteControlServiceServer;
 use kopuzer_proto::v1::sync_service_server::SyncServiceServer;
 use tonic::transport::Server;
+use tonic_web::GrpcWebLayer;
+use tower::ServiceBuilder;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use kopuzer_server::auth::oauth::OAuthVerifier;
 use kopuzer_server::auth::passkey::PasskeyService;
@@ -74,6 +79,12 @@ async fn main() -> Result<()> {
         .context("failed to build gRPC reflection service")?;
 
     let grpc_server = Server::builder()
+        .accept_http1(true)
+        .layer(
+            ServiceBuilder::new()
+                .layer(cors_layer(&config.web_player_allowed_origins))
+                .layer(GrpcWebLayer::new()),
+        )
         .add_service(health_service)
         .add_service(reflection)
         .add_service(AuthServiceServer::new(AuthGrpc::new(state.clone())))
@@ -98,6 +109,34 @@ async fn main() -> Result<()> {
 
     tracing::info!("kopuzer stopped cleanly");
     Ok(())
+}
+
+fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
+    let allow_origin = if allowed_origins.is_empty() || allowed_origins.iter().any(|o| o == "*") {
+        AllowOrigin::any()
+    } else {
+        AllowOrigin::list(
+            allowed_origins
+                .iter()
+                .filter_map(|origin| HeaderValue::from_str(origin).ok()),
+        )
+    };
+
+    CorsLayer::new()
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            HeaderName::from_static("x-grpc-web"),
+            HeaderName::from_static("x-user-agent"),
+            HeaderName::from_static("grpc-timeout"),
+        ])
+        .expose_headers([
+            HeaderName::from_static("grpc-status"),
+            HeaderName::from_static("grpc-message"),
+            HeaderName::from_static("grpc-status-details-bin"),
+        ])
+        .allow_origin(allow_origin)
 }
 
 async fn shutdown_signal() {

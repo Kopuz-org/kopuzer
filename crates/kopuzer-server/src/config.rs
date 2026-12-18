@@ -15,6 +15,8 @@ pub struct Config {
     pub oauth: OAuthConfig,
     pub passkey: PasskeyConfig,
     pub telemetry: TelemetryConfig,
+    pub web_player_enabled: bool,
+    pub web_player_allowed_origins: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,8 +158,21 @@ impl Config {
                 prometheus_metrics_enabled: bool_env("PROMETHEUS_METRICS_ENABLED", otel_enabled),
                 json_logs: bool_env("LOG_JSON", false),
             },
+            web_player_enabled: bool_env("WEB_PLAYER_ENABLED", true),
+            web_player_allowed_origins: parse_allowed_origins(&env_or(
+                "WEB_PLAYER_ALLOWED_ORIGINS",
+                "*",
+            )),
         })
     }
+}
+
+fn parse_allowed_origins(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -205,4 +220,19 @@ fn u32_env(key: &str, default: u32) -> u32 {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_comma_separated_origins() {
+        assert_eq!(parse_allowed_origins("*"), vec!["*"]);
+        assert_eq!(
+            parse_allowed_origins(" https://app.kopuz.app , http://localhost:8080 ,,"),
+            vec!["https://app.kopuz.app", "http://localhost:8080"]
+        );
+        assert!(parse_allowed_origins("   ").is_empty());
+    }
 }

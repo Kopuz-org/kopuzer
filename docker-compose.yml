@@ -12,7 +12,7 @@ services:
         condition: service_healthy
     ports:
       - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam)
-      - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks)
+      - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks, web player)
     environment:
       KOPUZER_GRPC_ADDR: 0.0.0.0:50051
       KOPUZER_HTTP_ADDR: 0.0.0.0:8080
@@ -38,6 +38,9 @@ services:
       WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-localhost}
       WEBAUTHN_RP_ORIGIN: ${WEBAUTHN_RP_ORIGIN:-http://localhost:8080}
       WEBAUTHN_RP_NAME: ${WEBAUTHN_RP_NAME:-Kopuz}
+      # Web player (browser client over gRPC-web)
+      WEB_PLAYER_ENABLED: ${WEB_PLAYER_ENABLED:-true}
+      WEB_PLAYER_ALLOWED_ORIGINS: ${WEB_PLAYER_ALLOWED_ORIGINS:-*}
       # Telemetry (default OFF; enable with OTEL_ENABLED=true and `--profile telemetry`)
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}

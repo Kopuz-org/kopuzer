@@ -19,6 +19,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural spec
 - **E2EE Op-Log Sync (`SyncService`):** Append-only encrypted deltas deduplicated by `(device_id, client_seq)`, live `WatchOps` stream via Redis Pub/Sub, and encrypted snapshots for compaction or queue handoff.
 - **Anywhere Remote Control (`RemoteControlService`):** Bidirectional device tunnels + Redis Pub/Sub relay so devices can control each other across any network with E2EE payloads.
 - **Listen-Together Jam Rooms (`JamService`):** Short invite codes, server-authoritative clock sync (`JamClockPing`/`JamClockPong`), portable cross-backend track descriptors, and collaborative or host-controlled playback policies.
+- **Web Player (gRPC-web):** A dependency-free browser client served at `/` on the HTTP listener using the same API over gRPC-web. Sign in, stream audio from a Locker or self-hosted library, inspect online devices and relay pre-encrypted commands, and create or join Jam rooms with playback, queue, and clock controls. Configure with `WEB_PLAYER_ENABLED` and `WEB_PLAYER_ALLOWED_ORIGINS`.
 - **Observability (Default OFF):** OpenTelemetry OTLP trace exporter (`OTEL_ENABLED=false` by default) and Prometheus `/metrics` endpoint ready for Grafana, Tempo, and Prometheus.
 
 ## Quick Start (Docker Compose)
@@ -36,10 +37,13 @@ OTEL_ENABLED=true PROMETHEUS_METRICS_ENABLED=true docker compose --profile telem
 ```
 
 Endpoints:
+- Web player (open in a browser): `http://localhost:8080/`
 - gRPC: `localhost:50051`
 - HTTP health / OAuth callback: `http://localhost:8080/healthz`, `/readyz`, `/oauth/{provider}/callback`
 - Prometheus metrics (when enabled): `http://localhost:8080/metrics`
 - Grafana (with `--profile telemetry`): `http://localhost:3000` (`admin` / `admin`)
+
+The web player talks to the gRPC listener over gRPC-web, defaulting to `http://<host>:50051` when served from port `8080`. Override the endpoint with `?grpc=https://grpc.example.com` when the browser reaches Kopuzer through a different ingress path. Set `WEB_PLAYER_ENABLED=false` to hide the static client and `WEB_PLAYER_ALLOWED_ORIGINS` to a comma-separated list of trusted browser origins in production.
 
 ## Kubernetes / Helm
 
