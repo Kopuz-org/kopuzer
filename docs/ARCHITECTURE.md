@@ -179,7 +179,7 @@ The portable profile (sources without credentials, themes, layout, playback and 
 ### Clock Synchronization & Drift Control
 
 - Every `JamSetPlayback` stamps `anchor_server_ms = Utc::now().timestamp_millis()` and increments `rev` before persisting to PostgreSQL and publishing to Redis channel `kopuzer:jam:{room_id}`.
-- `SendJamFrame` applies `JamClientFrame` payloads through the same policy checks as `JamStream` and returns `JamFrameAck`; `WatchJamRoom` registers presence, sends an initial room snapshot, and forwards live broadcasts until the client disconnects. Clock pongs from `SendJamFrame` are broadcast to room watchers so browser clients can compute RTT and clock offset.
+- `SendJamFrame` applies `JamClientFrame` payloads through the same policy checks as `JamStream` and returns `JamFrameAck`; `WatchJamRoom` registers presence, sends an initial room snapshot, and forwards live broadcasts until the client disconnects. Playback and queue frames are accepted only from a device that currently has `WatchJamRoom` or `JamStream` open for the room as the same user; otherwise the call fails with `FAILED_PRECONDITION`. A `JamClockPing` needs no presence and its `JamClockPong` is returned in `JamFrameAck.clock_pong` to the sender only, so browser clients compute RTT and clock offset without a Redis round trip or fan-out to other members.
 - Clients measure clock offset against the hub via `JamClockPing` -> `JamClockPong { client_sent_ms, server_received_ms, server_sent_ms }`:
   - `rtt = client_received_ms - client_sent_ms`
   - `offset = ((server_received_ms - client_sent_ms) + (server_sent_ms - client_received_ms)) / 2`

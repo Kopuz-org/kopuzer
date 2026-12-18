@@ -155,6 +155,9 @@ message SendJamFrameRequest {
 message JamFrameAck {
   bool accepted = 1;
   string error = 2;
+  // Set when the frame was a JamClockPing; pongs are returned only to the
+  // sender instead of being broadcast to the room.
+  JamClockPong clock_pong = 3;
 }
 
 message WatchJamRoomRequest {

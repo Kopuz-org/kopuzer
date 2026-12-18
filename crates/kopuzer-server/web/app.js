@@ -1297,7 +1297,7 @@
   }
 
   function decodeJamFrameAck(bytes) {
-    const out = { accepted: false, error: "" };
+    const out = { accepted: false, error: "", clockPong: null };
     decodeFields(bytes, (field, wireType, r) => {
       if (field === 1 && wireType === 0) {
         out.accepted = r.readBigInt() !== 0n;
@@ -1307,9 +1307,26 @@
         out.error = r.readString();
         return true;
       }
+      if (field === 3 && wireType === 2) {
+        out.clockPong = decodeJamClockPong(r.readBytes());
+        return true;
+      }
       return false;
     });
     return out;
+  }
+
+  function decodeJamClockPong(bytes) {
+    const pong = { clientSentMs: 0, serverReceivedMs: 0, serverSentMs: 0 };
+    decodeFields(bytes, (field, wireType, r) => {
+      if (wireType !== 0) return false;
+      if (field === 1) pong.clientSentMs = r.readNumber();
+      else if (field === 2) pong.serverReceivedMs = r.readNumber();
+      else if (field === 3) pong.serverSentMs = r.readNumber();
+      else return false;
+      return true;
+    });
+    return pong;
   }
 
   function decodeJamServerFrame(bytes) {
@@ -1328,23 +1345,7 @@
       }
       if (field === 3) {
         out.type = "clock_pong";
-        const pong = { clientSentMs: 0, serverReceivedMs: 0, serverSentMs: 0 };
-        decodeFields(r.readBytes(), (innerField, innerWireType, inner) => {
-          if (innerField === 1 && innerWireType === 0) {
-            pong.clientSentMs = inner.readNumber();
-            return true;
-          }
-          if (innerField === 2 && innerWireType === 0) {
-            pong.serverReceivedMs = inner.readNumber();
-            return true;
-          }
-          if (innerField === 3 && innerWireType === 0) {
-            pong.serverSentMs = inner.readNumber();
-            return true;
-          }
-          return false;
-        });
-        out.clockPong = pong;
+        out.clockPong = decodeJamClockPong(r.readBytes());
         return true;
       }
       if (field === 4) {
@@ -2325,6 +2326,7 @@
     try {
       const ack = await sendJamFrame(encodeJamClientFrame("clock_ping", { clientSentMs: sent }));
       if (!ack.accepted) state.jam.pendingPings.delete(sent);
+      else if (ack.clockPong) handleClockPong(ack.clockPong);
     } catch (_) {
       state.jam.pendingPings.delete(sent);
     }

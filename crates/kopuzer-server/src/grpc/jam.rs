@@ -39,11 +39,6 @@ enum JamBroadcast {
     MemberLeft {
         user_id: String,
     },
-    ClockPong {
-        client_sent_ms: i64,
-        server_received_ms: i64,
-        server_sent_ms: i64,
-    },
 }
 
 enum FrameEffect {
@@ -235,15 +230,6 @@ fn broadcast_to_server_frame(event: JamBroadcast) -> JamServerFrame {
         JamBroadcast::MemberLeft { user_id } => {
             jam_server_frame::Payload::MemberLeftUserId(user_id)
         }
-        JamBroadcast::ClockPong {
-            client_sent_ms,
-            server_received_ms,
-            server_sent_ms,
-        } => jam_server_frame::Payload::ClockPong(JamClockPong {
-            client_sent_ms,
-            server_received_ms,
-            server_sent_ms,
-        }),
     };
     JamServerFrame {
         payload: Some(payload),
@@ -569,6 +555,7 @@ impl JamService for JamGrpc {
             return Ok(Response::new(JamFrameAck {
                 accepted: false,
                 error: "missing Jam frame".to_string(),
+                ..Default::default()
             }));
         };
         let device_id = if req.device_id.trim().is_empty() {
@@ -579,6 +566,21 @@ impl JamService for JamGrpc {
         let is_host = room.host_user_id == auth.user_id;
         let channel = jam_room_channel(&room_id.to_string());
         let user_id = user.id.to_string();
+        let is_ping = matches!(frame.payload, Some(jam_client_frame::Payload::ClockPing(_)));
+        // State-changing frames come only from a device that is watching the
+        // room, so knowing a room id is not enough to drive someone's Jam.
+        if !is_ping
+            && !self
+                .state
+                .redis
+                .is_jam_member(&room_id.to_string(), &device_id, &user_id)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
+        {
+            return Err(Status::failed_precondition(
+                "open WatchJamRoom or JamStream for this device before sending Jam frames",
+            ));
+        }
         let effect = apply_client_frame(
             &self.state,
             room_id,
@@ -592,34 +594,26 @@ impl JamService for JamGrpc {
         let ack = match effect {
             FrameEffect::Ignored => JamFrameAck {
                 accepted: true,
-                error: String::new(),
+                ..Default::default()
             },
             FrameEffect::Error(error) => JamFrameAck {
                 accepted: false,
                 error,
+                ..Default::default()
             },
             FrameEffect::RoomGone => JamFrameAck {
                 accepted: false,
                 error: "jam room not found".to_string(),
+                ..Default::default()
             },
-            FrameEffect::ClockPong(pong) => {
-                let broadcast = JamBroadcast::ClockPong {
-                    client_sent_ms: pong.client_sent_ms,
-                    server_received_ms: pong.server_received_ms,
-                    server_sent_ms: pong.server_sent_ms,
-                };
-                let json = serde_json::to_string(&broadcast)
-                    .map_err(|e| Status::internal(e.to_string()))?;
-                self.state
-                    .redis
-                    .publish(&channel, &json)
-                    .await
-                    .map_err(|e| Status::internal(e.to_string()))?;
-                JamFrameAck {
-                    accepted: true,
-                    error: String::new(),
-                }
-            }
+            // Returned only to the sender: broadcasting would fan every
+            // member's pings out to the whole room and add the Redis hop to
+            // the measured round trip.
+            FrameEffect::ClockPong(pong) => JamFrameAck {
+                accepted: true,
+                error: String::new(),
+                clock_pong: Some(pong),
+            },
         };
         tracing::debug!(
             %room_id,
@@ -935,6 +929,37 @@ mod tests {
             .expect("create jam room")
     }
 
+    /// Opens a watch for `device_id` and waits for its snapshot, so the
+    /// device is registered as present in the room.
+    async fn watch(
+        grpc: &JamGrpc,
+        token: &str,
+        room_id: Uuid,
+        device_id: &str,
+    ) -> <JamGrpc as JamService>::WatchJamRoomStream {
+        let mut stream = grpc
+            .watch_jam_room(authed(
+                WatchJamRoomRequest {
+                    room_id: room_id.to_string(),
+                    device_id: device_id.into(),
+                },
+                token,
+            ))
+            .await
+            .expect("watch jam room")
+            .into_inner();
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("snapshot timeout")
+            .expect("snapshot stream ended")
+            .expect("snapshot error");
+        assert!(matches!(
+            first.payload,
+            Some(jam_server_frame::Payload::RoomSnapshot(_))
+        ));
+        stream
+    }
+
     fn playback_frame(playing: bool, position_ms: u64) -> JamClientFrame {
         JamClientFrame {
             payload: Some(jam_client_frame::Payload::SetPlayback(JamSetPlayback {
@@ -1031,6 +1056,8 @@ mod tests {
         let member_token = token_for(&state, member, "web-member");
         let room = create_room(&state, host, JamControlPolicy::HostOnly).await;
         let grpc = JamGrpc::new(state.clone());
+        let _host_watch = watch(&grpc, &host_token, room.id, "web-host").await;
+        let _member_watch = watch(&grpc, &member_token, room.id, "web-member").await;
 
         let host_ack = grpc
             .send_jam_frame(authed(
@@ -1136,6 +1163,7 @@ mod tests {
             other => panic!("expected room snapshot, got {other:?}"),
         }
 
+        // Pings are answered in the ack, not broadcast to other watchers.
         let sent = Utc::now().timestamp_millis();
         let ack = grpc
             .send_jam_frame(authed(
@@ -1154,23 +1182,64 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(ack.accepted, "clock ping error: {}", ack.error);
+        let pong = ack.clock_pong.expect("ack carries the clock pong");
+        assert_eq!(pong.client_sent_ms, sent);
+        assert!(pong.server_received_ms >= sent);
+        assert!(pong.server_sent_ms >= pong.server_received_ms);
 
-        let mut saw_pong = false;
-        for _ in 0..6 {
-            let frame = tokio::time::timeout(Duration::from_secs(5), stream.next())
-                .await
-                .expect("pong timeout")
-                .expect("pong stream ended")
-                .expect("pong error");
-            if let Some(jam_server_frame::Payload::ClockPong(pong)) = frame.payload
-                && pong.client_sent_ms == sent
-            {
-                assert!(pong.server_received_ms >= sent);
-                saw_pong = true;
-                break;
-            }
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(300), stream.next()).await
+        {
+            let frame = frame.expect("watch frame");
+            assert!(
+                !matches!(frame.payload, Some(jam_server_frame::Payload::ClockPong(_))),
+                "watcher should not receive another member's pong"
+            );
         }
-        assert!(saw_pong, "watcher did not receive clock pong");
         drop(stream);
+    }
+
+    #[tokio::test]
+    async fn state_changing_frames_require_a_watching_device() {
+        let Some(state) = test_state().await else {
+            return;
+        };
+        let host = test_user(&state.db).await;
+        let outsider = test_user(&state.db).await;
+        let host_token = token_for(&state, host, "web-host");
+        let outsider_token = token_for(&state, outsider, "web-outsider");
+        let room = create_room(&state, host, JamControlPolicy::Everyone).await;
+        let grpc = JamGrpc::new(state.clone());
+
+        let send = |token: String, device: &'static str| {
+            let grpc = grpc.clone();
+            let room_id = room.id.to_string();
+            async move {
+                grpc.send_jam_frame(authed(
+                    SendJamFrameRequest {
+                        room_id,
+                        device_id: device.into(),
+                        frame: Some(playback_frame(true, 10)),
+                    },
+                    &token,
+                ))
+                .await
+            }
+        };
+
+        // Not watching: rejected even though the policy lets everyone control.
+        let err = send(outsider_token.clone(), "web-outsider")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // Claiming another user's watching device does not help either.
+        let host_watch = watch(&grpc, &host_token, room.id, "web-host").await;
+        let err = send(outsider_token, "web-host").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        let ack = send(host_token, "web-host").await.unwrap().into_inner();
+        assert!(ack.accepted, "{}", ack.error);
+        drop(host_watch);
     }
 }
