@@ -1064,6 +1064,11 @@ impl Database {
     }
 
     /// Atomically claim due pending rows and increment their attempt counter.
+    /// Claim up to `limit` due rows. Claiming pushes `next_attempt_at` out by a
+    /// lease so the rows stop being due while they are delivered: otherwise
+    /// another replica, or the next worker tick, could claim and send the same
+    /// scrobble again. `mark_scrobble_*` settles each row; if the worker dies
+    /// first, the row becomes due again when the lease ends.
     pub async fn claim_due_scrobbles(&self, limit: i64) -> Result<Vec<ScrobbleQueueRow>, DbError> {
         let rows = sqlx::query_as::<_, ScrobbleQueueRow>(
             r#"
@@ -1076,7 +1081,8 @@ impl Database {
                 FOR UPDATE SKIP LOCKED
             )
             UPDATE scrobble_queue AS queue
-            SET attempts = queue.attempts + 1
+            SET attempts = queue.attempts + 1,
+                next_attempt_at = NOW() + INTERVAL '15 minutes'
             FROM due
             WHERE queue.id = due.id
             RETURNING queue.id, queue.user_id, queue.service, queue.client_id,

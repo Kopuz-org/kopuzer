@@ -765,7 +765,7 @@ async fn failures_increment_attempts_and_schedule_backoff() {
     let mock = MockServer::start().await;
     mock.push_lastfm(MockResponse::status(
         200,
-        r#"{"error":9,"message":"Invalid session key"}"#,
+        r#"{"error":16,"message":"Temporary error"}"#,
     ));
     mock.push_listenbrainz(MockResponse::status(500, "upstream down"));
 
@@ -806,8 +806,8 @@ async fn failures_increment_attempts_and_schedule_backoff() {
             "retry scheduled {delta}ms ahead"
         );
         if item.service == "lastfm" {
-            assert!(item.last_error.contains("lastfm error 9"));
-            assert!(item.last_error.contains("Invalid session key"));
+            assert!(item.last_error.contains("lastfm error 16"));
+            assert!(item.last_error.contains("Temporary error"));
         } else {
             assert!(item.last_error.contains("listenbrainz returned HTTP 500"));
             assert!(item.last_error.contains("upstream down"));
@@ -1042,4 +1042,70 @@ async fn retry_requeues_failed_rows_for_owner_only() {
         assert!(item.last_error.is_empty());
         assert!(item.next_attempt_at_unix_ms <= Utc::now().timestamp_millis() + 5_000);
     }
+}
+
+#[tokio::test]
+async fn credential_errors_fail_without_retrying() {
+    let Some((_guard, ctx)) = setup().await else {
+        return;
+    };
+    let user = create_user(&ctx.db).await;
+    enable_both(&ctx.db, user).await;
+    let mock = MockServer::start().await;
+    mock.push_lastfm(MockResponse::status(
+        200,
+        r#"{"error":9,"message":"Invalid session key"}"#,
+    ));
+    mock.push_listenbrainz(MockResponse::status(401, "invalid token"));
+
+    submit_scrobbles(
+        &ctx.db,
+        user,
+        SubmitScrobblesRequest {
+            scrobbles: vec![record("Artist", "Track", "client-perm")],
+        },
+    )
+    .await
+    .unwrap();
+
+    let relay = mock.relay(&ctx.db, default_relay_config());
+    let counts = relay.process_due_once().await.unwrap();
+    assert_eq!((counts.claimed, counts.retried, counts.failed), (2, 0, 2));
+    let failed = list_scrobble_queue(
+        &ctx.db,
+        user,
+        ListScrobbleQueueRequest {
+            limit: 100,
+            status: "failed".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed.items.len(), 2);
+    assert!(failed.items.iter().all(|item| item.attempts == 1));
+}
+
+#[tokio::test]
+async fn claimed_rows_are_not_claimed_again_while_leased() {
+    let Some((_guard, ctx)) = setup().await else {
+        return;
+    };
+    let user = create_user(&ctx.db).await;
+    enable_lastfm(&ctx.db, user).await;
+    submit_scrobbles(
+        &ctx.db,
+        user,
+        SubmitScrobblesRequest {
+            scrobbles: vec![record("Artist", "Track", "client-lease")],
+        },
+    )
+    .await
+    .unwrap();
+
+    // A second worker polling while the first is still delivering must not
+    // pick up the same row and send a duplicate scrobble.
+    let first = ctx.db.claim_due_scrobbles(10).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].next_attempt_at > Utc::now() + chrono::Duration::minutes(10));
+    assert!(ctx.db.claim_due_scrobbles(10).await.unwrap().is_empty());
 }

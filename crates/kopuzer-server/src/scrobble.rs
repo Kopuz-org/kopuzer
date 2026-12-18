@@ -47,6 +47,16 @@ impl DeliveryError {
         }
     }
 
+    /// A response that names a client error: retrying it unchanged cannot
+    /// succeed, so it fails at once instead of using up the retry budget.
+    fn from_response(message: String, retry_after: Option<Duration>, permanent: bool) -> Self {
+        Self {
+            message,
+            retry_after,
+            permanent,
+        }
+    }
+
     fn permanent(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -210,13 +220,14 @@ impl ScrobbleRelay {
         let body = response.text().await.unwrap_or_else(|_| String::new());
 
         if !status.is_success() {
-            return Err(DeliveryError::with_retry_after(
+            return Err(DeliveryError::from_response(
                 format!(
                     "lastfm returned HTTP {}: {}",
                     status.as_u16(),
                     body_snippet(&body)
                 ),
                 retry_after,
+                http_status_is_permanent(status.as_u16()),
             ));
         }
 
@@ -239,9 +250,10 @@ impl ScrobbleRelay {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown error");
-            return Err(DeliveryError::with_retry_after(
+            return Err(DeliveryError::from_response(
                 format!("lastfm error {code}: {message}"),
                 retry_after,
+                lastfm_error_is_permanent(code),
             ));
         }
 
@@ -279,18 +291,33 @@ impl ScrobbleRelay {
         let body = response.text().await.unwrap_or_else(|_| String::new());
 
         if !status.is_success() {
-            return Err(DeliveryError::with_retry_after(
+            return Err(DeliveryError::from_response(
                 format!(
                     "listenbrainz returned HTTP {}: {}",
                     status.as_u16(),
                     body_snippet(&body)
                 ),
                 retry_after,
+                http_status_is_permanent(status.as_u16()),
             ));
         }
 
         Ok(())
     }
+}
+
+/// 4xx responses other than 408 (timeout) and 429 (rate limited) mean the
+/// request or its credentials are wrong; 5xx and the rest may pass later.
+pub fn http_status_is_permanent(status: u16) -> bool {
+    (400..500).contains(&status) && status != 408 && status != 429
+}
+
+/// Last.fm error codes worth retrying: 8 operation failed, 11 service
+/// offline, 16 temporary error, 29 rate limit exceeded. Every other code
+/// (invalid session key, invalid API key, bad parameters, suspended key)
+/// fails the same way on every attempt.
+pub fn lastfm_error_is_permanent(code: i64) -> bool {
+    !matches!(code, 8 | 11 | 16 | 29)
 }
 
 /// Exponential backoff starting at `base_secs` for attempt 1 and capped at
@@ -409,6 +436,22 @@ fn body_snippet(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_errors_are_permanent_and_transient_ones_retry() {
+        for status in [400, 401, 403, 404, 422] {
+            assert!(http_status_is_permanent(status), "{status}");
+        }
+        for status in [408, 429, 500, 502, 503] {
+            assert!(!http_status_is_permanent(status), "{status}");
+        }
+        for code in [4, 6, 9, 10, 13, 26] {
+            assert!(lastfm_error_is_permanent(code), "{code}");
+        }
+        for code in [8, 11, 16, 29] {
+            assert!(!lastfm_error_is_permanent(code), "{code}");
+        }
+    }
 
     #[test]
     fn lastfm_signature_matches_known_md5() {
