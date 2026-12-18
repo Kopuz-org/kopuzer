@@ -196,14 +196,14 @@ Self-host mode turns a Kopuzer instance into a small personal music server for p
 - The folder is walked recursively, skipping entries whose names start with `.` and skipping symlinks entirely (files and directories) so links cannot create cycles or escape the root.
 - Indexed extensions: `flac`, `mp3`, `m4a`, `mp4`, `ogg`, `opus`, `wav`, `aac`, `aiff`, `wma`. Content types are inferred from the extension (`audio/flac`, `audio/mpeg`, `audio/mp4`, `audio/ogg`, `audio/opus`, `audio/wav`, `audio/aac`, `audio/aiff`, `audio/x-ms-wma`).
 - Tags and duration are read with `lofty` on a blocking worker. Missing tags fall back to the filename stem for title, parent directories (`Artist/Album/track.ext`) for artist and album, and explicit defaults to `false`. Unparseable/dummy files are still indexed with fallback metadata and duration `0`.
-- Scans are serialized by an in-process Tokio mutex. Each scan replaces the index in one PostgreSQL transaction: new rows are inserted, changed rows are updated in place, unchanged rows only refresh `scanned_at`/`available`, and rows whose files disappeared are deleted. The track `id` is preserved across rescans as long as `relative_path` is unchanged.
+- Scans are serialized by an in-process Tokio mutex. Each scan replaces the index in one PostgreSQL transaction: new rows are inserted, changed rows are updated in place, unchanged rows only refresh `scanned_at`/`available`, and rows whose files disappeared are marked `available = FALSE` (hidden from every RPC) rather than deleted. The track `id` is preserved across rescans as long as `relative_path` is unchanged, including when a file disappears and later returns. If the root itself cannot be resolved or listed (for example an unmounted share), the scan fails and the index is left untouched instead of being treated as an empty library.
 
 ### API Behavior and Streams
 
 - `ListTracks` supports `query` (case-insensitive substring match on title, artist, album, and relative path with literal `%`/`_`/`\`), default `limit` 100 (max 500), and an opaque base64url `page_token`. Invalid tokens return `INVALID_ARGUMENT`.
 - `GetTrack` returns the stored metadata for a track id; unknown, unavailable, or malformed ids fail (`NOT_FOUND` / `INVALID_ARGUMENT`).
 - `StreamTrack` opens the canonicalized file under the root, verifies the canonical path is still inside the root, and streams 64 KiB `LibraryChunk` frames carrying `content_type`, chunk byte `offset`, and `total_size`. `length = 0` reads to end of file; `offset > total_size` returns `OUT_OF_RANGE`; `offset == total_size` returns an empty stream. Files removed after scanning return `NOT_FOUND`. Reads seek and run on Tokio's async file I/O so streaming does not block async workers.
-- `Rescan` returns `{ added, updated, removed, total }`.
+- `Rescan` returns `{ added, updated, removed, total }`, where `removed` counts tracks newly marked unavailable. A `Rescan` that arrives while another scan (manual, startup, or periodic) is running returns `ABORTED` instead of queueing a second full scan.
 - `GetStats` returns available track count, total bytes, canonical root path, and the last scan timestamp in Unix milliseconds (`0` if never scanned).
 
 ### Storage

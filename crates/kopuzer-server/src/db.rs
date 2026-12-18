@@ -978,14 +978,19 @@ impl Database {
             }
         }
 
+        // Missing files are marked unavailable rather than deleted, so a file
+        // that comes back at the same path keeps its track id and client
+        // references to it stay valid.
         let mut removed_paths: Vec<String> = existing
-            .keys()
-            .filter(|path| !seen.contains(*path))
-            .cloned()
+            .values()
+            .filter(|row| row.available && !seen.contains(&row.relative_path))
+            .map(|row| row.relative_path.clone())
             .collect();
         removed_paths.sort();
         if !removed_paths.is_empty() {
-            sqlx::query("DELETE FROM library_tracks WHERE relative_path = ANY($1)")
+            sqlx::query(
+                "UPDATE library_tracks SET available = FALSE, updated_at = NOW() WHERE relative_path = ANY($1)",
+            )
                 .bind(&removed_paths)
                 .execute(&mut *tx)
                 .await?;

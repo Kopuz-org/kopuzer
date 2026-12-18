@@ -234,8 +234,9 @@ impl LibraryService for LibraryGrpc {
         let summary = self
             .state
             .library
-            .rescan(&self.state.db)
+            .try_rescan(&self.state.db)
             .await
+            .ok_or_else(|| Status::aborted("a library scan is already running; try again later"))?
             .map_err(|error| {
                 tracing::error!(%error, "self-host library rescan failed");
                 Status::internal(format!("library rescan failed: {error}"))
@@ -327,11 +328,9 @@ async fn stream_file(
         if tx.send(Ok(chunk)).await.is_err() {
             return;
         }
+        // A short read is not end of file; only `Ok(0)` is.
         offset = offset.saturating_add(read as u64);
         remaining -= read as u64;
-        if read < to_read {
-            break;
-        }
     }
 }
 
@@ -580,6 +579,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unreachable_root_keeps_tracks_and_returning_files_keep_ids() {
+        let Some((db, _guard)) = lock_and_prepare().await else {
+            return;
+        };
+        let root = temp_root("unmount");
+        write_file(&root, "Artist/Album/song.mp3", b"song");
+        let state = test_state(
+            &db,
+            SelfHostConfig {
+                music_dir: Some(root.clone()),
+                scan_on_startup: false,
+                rescan_interval_secs: 0,
+            },
+        )
+        .await;
+        let list = || async {
+            db.list_library_tracks(100, 0, None)
+                .await
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        state.library.rescan(&db).await.unwrap();
+        let ids = list().await;
+        assert_eq!(ids.len(), 1);
+
+        // The folder disappears (an unmounted share): the scan fails and the
+        // index is left alone instead of looking like an empty library.
+        let parked = root.with_extension("parked");
+        fs::rename(&root, &parked).unwrap();
+        assert!(state.library.rescan(&db).await.is_err());
+        assert_eq!(list().await, ids);
+        fs::rename(&parked, &root).unwrap();
+
+        // A file that goes away and comes back keeps its track id.
+        let song = root.join("Artist/Album/song.mp3");
+        let held = root.join("song.held");
+        fs::rename(&song, &held).unwrap();
+        assert_eq!(state.library.rescan(&db).await.unwrap().removed, 1);
+        assert!(list().await.is_empty());
+        assert_eq!(state.library.rescan(&db).await.unwrap().removed, 0);
+        fs::rename(&held, &song).unwrap();
+        state.library.rescan(&db).await.unwrap();
+        assert_eq!(list().await, ids);
+    }
+
+    #[tokio::test]
     async fn scan_list_get_stats_and_rescan_mutations() {
         let Some((db, _guard)) = lock_and_prepare().await else {
             return;
@@ -628,15 +676,24 @@ mod tests {
             (2, 0, 0, 2)
         );
 
-        // Concurrent rescans serialize and both succeed.
+        // Concurrent rescans never queue: one runs, and a request that finds
+        // a scan in progress is refused with ABORTED instead of rescanning.
         let (first, second) = tokio::join!(
             grpc.rescan(bearer_request(&token, RescanLibraryRequest {})),
             grpc.rescan(bearer_request(&token, RescanLibraryRequest {})),
         );
-        assert_eq!(first.unwrap().into_inner().total, 2);
-        let second = second.unwrap().into_inner();
-        assert_eq!(second.total, 2);
-        assert_eq!(second.updated, 0);
+        let mut succeeded = 0;
+        for result in [first, second] {
+            match result {
+                Ok(summary) => {
+                    let summary = summary.into_inner();
+                    assert_eq!((summary.total, summary.updated), (2, 0));
+                    succeeded += 1;
+                }
+                Err(status) => assert_eq!(status.code(), tonic::Code::Aborted),
+            }
+        }
+        assert!(succeeded >= 1);
 
         let listed = grpc
             .list_tracks(bearer_request(

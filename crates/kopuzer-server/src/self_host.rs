@@ -88,14 +88,29 @@ impl SelfHostLibrary {
 
     /// Walk the configured folder and atomically replace the indexed rows.
     /// Concurrent scans are serialized so two rescans cannot interleave.
+    /// Like `rescan`, but returns `None` instead of queueing behind a scan that
+    /// is already running, so callers cannot stack up full rescans.
+    pub async fn try_rescan(&self, db: &Database) -> Option<Result<LibraryScanSummary>> {
+        let guard = self.scan_lock.try_lock().ok()?;
+        Some(self.rescan_locked(db, guard).await)
+    }
+
     pub async fn rescan(&self, db: &Database) -> Result<LibraryScanSummary> {
         let _guard = self.scan_lock.lock().await;
+        self.rescan_locked(db, _guard).await
+    }
+
+    async fn rescan_locked(
+        &self,
+        db: &Database,
+        _guard: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<LibraryScanSummary> {
         let Some(root) = self.root.clone() else {
             bail!("self-host mode is not configured (SELF_HOST_MUSIC_DIR is unset)");
         };
         let tracks = tokio::task::spawn_blocking(move || scan_library_root(&root))
             .await
-            .context("library scan worker panicked")?;
+            .context("library scan worker panicked")??;
         let summary = db
             .apply_library_scan(&tracks)
             .await
@@ -200,14 +215,16 @@ fn relative_path_string(path: &Path) -> String {
         .join("/")
 }
 
-fn scan_library_root(root: &Path) -> Vec<ScannedLibraryTrack> {
-    let canonical_root = match root.canonicalize() {
-        Ok(root) => root,
-        Err(error) => {
-            tracing::warn!(%error, path = %root.display(), "failed to canonicalize library root");
-            return Vec::new();
-        }
-    };
+/// Walk `root` and return every supported audio file under it. Fails when the
+/// root itself cannot be resolved or listed: an unmounted or unreadable folder
+/// must not look like an empty library, or applying the scan would mark every
+/// track as removed.
+fn scan_library_root(root: &Path) -> Result<Vec<ScannedLibraryTrack>> {
+    let canonical_root = root
+        .canonicalize()
+        .with_context(|| format!("library root is not reachable: {}", root.display()))?;
+    std::fs::read_dir(&canonical_root)
+        .with_context(|| format!("library root is not readable: {}", canonical_root.display()))?;
     let mut stack = vec![canonical_root.clone()];
     let mut tracks = Vec::new();
 
@@ -289,7 +306,7 @@ fn scan_library_root(root: &Path) -> Vec<ScannedLibraryTrack> {
     }
 
     tracks.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    tracks
+    Ok(tracks)
 }
 
 struct ExtractedMetadata {
