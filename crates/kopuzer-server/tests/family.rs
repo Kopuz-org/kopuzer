@@ -1206,3 +1206,154 @@ async fn parental_controls_enforce_allowed_hours_including_wraparound() {
     assert_eq!(bytes.len(), 32);
     env.cleanup().await;
 }
+
+#[tokio::test]
+async fn promoted_children_drop_their_parental_controls() {
+    let Some(env) = setup_with(6, 3600).await else {
+        return;
+    };
+    let owner = env.user().await;
+    env.family.create_family(owner, "Home").await.unwrap();
+    let child = add_member(&env, &env.family, owner, FamilyRole::Child, "Kid").await;
+    env.family
+        .update_member(
+            owner,
+            UpdateMemberRequest {
+                share_locker: true,
+                update_sharing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let explicit = upload(&env.locker, owner, "explicit.flac", &unique_bytes(64), true).await;
+    env.family
+        .set_parental_controls(
+            owner,
+            SetParentalControlsRequest {
+                user_id: child.to_string(),
+                allow_explicit: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let req = || StreamFamilyTrackRequest {
+        track_id: explicit.id.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        collect_family_stream(&env.family, child, req())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    let promote = |role: FamilyRole| UpdateMemberRequest {
+        user_id: child.to_string(),
+        role: role as i32,
+        update_role: true,
+        ..Default::default()
+    };
+    env.family
+        .update_member(owner, promote(FamilyRole::Adult))
+        .await
+        .unwrap();
+    // As an adult the old restriction no longer applies...
+    collect_family_stream(&env.family, child, req())
+        .await
+        .expect("promoted member streams explicit tracks");
+    let listed = env.family.list_family_tracks(child, 0, "").await.unwrap();
+    assert_eq!(listed.tracks.len(), 1);
+
+    // ...and demoting again starts from defaults instead of reviving it.
+    env.family
+        .update_member(owner, promote(FamilyRole::Child))
+        .await
+        .unwrap();
+    let controls = env.family.get_parental_controls(child, "").await.unwrap();
+    assert!(controls.allow_explicit);
+    assert_eq!(controls.updated_at_unix_ms, 0);
+    collect_family_stream(&env.family, child, req())
+        .await
+        .expect("demoted member has default controls");
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn invites_stop_working_when_their_creator_loses_adult_rights() {
+    let Some(env) = setup_with(10, 3600).await else {
+        return;
+    };
+    let owner = env.user().await;
+    env.family.create_family(owner, "Home").await.unwrap();
+    let demoted = add_member(&env, &env.family, owner, FamilyRole::Adult, "A").await;
+    let removed = add_member(&env, &env.family, owner, FamilyRole::Adult, "B").await;
+    let from_demoted = env
+        .family
+        .create_invite(demoted, FamilyRole::Adult as i32)
+        .await
+        .unwrap();
+    let from_removed = env
+        .family
+        .create_invite(removed, FamilyRole::Adult as i32)
+        .await
+        .unwrap();
+
+    env.family
+        .update_member(
+            owner,
+            UpdateMemberRequest {
+                user_id: demoted.to_string(),
+                role: FamilyRole::Child as i32,
+                update_role: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    env.family
+        .remove_member(owner, &removed.to_string())
+        .await
+        .unwrap();
+
+    for invite in [&from_demoted, &from_removed] {
+        let joiner = env.user().await;
+        assert_eq!(
+            env.family
+                .join_family(joiner, &invite.code, "Alt")
+                .await
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+    }
+    // The owner's own invites are unaffected.
+    add_member(&env, &env.family, owner, FamilyRole::Adult, "C").await;
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn pending_invites_are_capped_per_family() {
+    let Some(env) = setup().await else {
+        return;
+    };
+    let owner = env.user().await;
+    env.family.create_family(owner, "Home").await.unwrap();
+    for _ in 0..kopuzer_server::db::MAX_PENDING_FAMILY_INVITES {
+        env.family
+            .create_invite(owner, FamilyRole::Adult as i32)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        env.family
+            .create_invite(owner, FamilyRole::Adult as i32)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+    env.cleanup().await;
+}

@@ -243,6 +243,8 @@ Households share a music library across separate Kopuz profiles. Every RPC requi
 
 - Codes are 8 characters drawn from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`, single-use, and expire after `FAMILY_INVITE_TTL_SECS` (default `86400`, minimum `60`).
 - `CreateInvite` is available to owners and adults. `FAMILY_ROLE_UNSPECIFIED` defaults to `ADULT`; `FAMILY_ROLE_OWNER` is coerced to `ADULT`; `CHILD` is allowed.
+- A family holds at most 50 unused invites at once; expired ones are purged when a new invite is created, and the 51st pending invite returns `RESOURCE_EXHAUSTED`.
+- An invite carries its creator's authority: if the creator leaves, is removed, or is changed to `CHILD`, their pending invites return `NOT_FOUND` on join.
 - `JoinFamily` validates the code, expiry, single-use state, caller's current family membership, and `FAMILY_MAX_MEMBERS` (default `12`, minimum `2`) inside one transaction with row locks on the invite and family rows. Concurrent joins with the same code therefore succeed for exactly one caller.
 
 ### Shared Libraries
@@ -253,7 +255,7 @@ Households share a music library across separate Kopuz profiles. Every RPC requi
 
 ### Parental Controls
 
-- Controls are stored per child member and can be set by the owner or an adult. Reading is allowed for the child themselves or for an owner/adult in the same family; owner/adult self-reads return defaults.
+- Controls are stored per child member and can be set by the owner or an adult. They are enforced only while the member's role is `CHILD`, and changing a child to `ADULT` deletes their stored controls, so a later demotion starts from defaults. Reading is allowed for the child themselves or for an owner/adult in the same family; owner/adult self-reads return defaults.
 - `allow_explicit = false` hides explicit tracks from that child's `ListFamilyTracks` results and rejects explicit tracks in `StreamFamilyTrack` with `PERMISSION_DENIED`.
 - `allowed_start_minute_utc` and `allowed_end_minute_utc` are UTC minutes in `0..=1440`. Both `0` means all day; otherwise the window is `[start, end)` and wraps across midnight when `start > end`. Streaming outside the window returns `PERMISSION_DENIED` (`outside allowed hours`). Equal non-zero start and end values are rejected.
 - `max_track_duration_ms` is stored and returned (`0` means unlimited). Locker track metadata does not carry duration yet, so this limit is informational until duration metadata is added to the locker contract.

@@ -170,6 +170,8 @@ pub enum LockerCommitError {
 pub const FAMILY_ROLE_OWNER: i16 = 1;
 pub const FAMILY_ROLE_ADULT: i16 = 2;
 pub const FAMILY_ROLE_CHILD: i16 = 3;
+/// Unused, unexpired invites a family may hold at once.
+pub const MAX_PENDING_FAMILY_INVITES: i64 = 50;
 
 #[derive(Debug, Clone, FromRow)]
 pub struct FamilyRow {
@@ -288,6 +290,8 @@ pub enum FamilyDbError {
     RemoveSelf,
     #[error("invalid role")]
     InvalidRole,
+    #[error("too many pending invites")]
+    TooManyInvites,
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 }
@@ -1484,6 +1488,27 @@ impl Database {
                 "only the owner or an adult can create invites",
             ));
         }
+        // Serialize invite creation per family so the pending cap holds, and
+        // drop rows that can never be redeemed before counting.
+        sqlx::query("SELECT 1 FROM families WHERE id = $1 FOR UPDATE")
+            .bind(membership.family_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM family_invites WHERE family_id = $1 AND used_at IS NULL AND expires_at <= NOW()",
+        )
+        .bind(membership.family_id)
+        .execute(&mut *tx)
+        .await?;
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM family_invites WHERE family_id = $1 AND used_at IS NULL",
+        )
+        .bind(membership.family_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if pending >= MAX_PENDING_FAMILY_INVITES {
+            return Err(FamilyDbError::TooManyInvites);
+        }
         let row = sqlx::query_as::<_, FamilyInviteRow>(
             r#"
             INSERT INTO family_invites (code, family_id, created_by, role, expires_at)
@@ -1528,6 +1553,25 @@ impl Database {
         }
         if invite.expires_at <= Utc::now() {
             return Err(FamilyDbError::InviteExpired);
+        }
+        // An invite carries its creator's authority: once they leave, are
+        // removed or become a child, their pending invites stop working.
+        let creator_can_invite: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM family_members
+                WHERE family_id = $1 AND user_id = $2 AND role IN ($3, $4)
+            )
+            "#,
+        )
+        .bind(invite.family_id)
+        .bind(invite.created_by)
+        .bind(FAMILY_ROLE_OWNER)
+        .bind(FAMILY_ROLE_ADULT)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !creator_can_invite {
+            return Err(FamilyDbError::InviteNotFound);
         }
 
         let already_in: bool =
@@ -1763,6 +1807,17 @@ impl Database {
                     .bind(new_role)
                     .execute(&mut *tx)
                     .await?;
+                    if new_role != FAMILY_ROLE_CHILD {
+                        // Controls only apply to children; a promoted member
+                        // must not keep (or later regain) stale restrictions.
+                        sqlx::query(
+                            "DELETE FROM family_parental_controls WHERE family_id = $1 AND user_id = $2",
+                        )
+                        .bind(caller.family_id)
+                        .bind(update.target_user_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                 }
                 _ => return Err(FamilyDbError::InvalidRole),
             }

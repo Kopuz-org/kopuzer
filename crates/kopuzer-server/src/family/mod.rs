@@ -268,15 +268,15 @@ impl FamilyService {
             .await
             .map_err(map_db_error)?
             .ok_or_else(|| Status::not_found("not in a family"))?;
-        let exclude_explicit = match self
-            .db
-            .get_parental_controls(membership.family_id, user_id)
-            .await
-            .map_err(map_db_error)?
-        {
-            Some(controls) => !controls.allow_explicit,
-            None => false,
+        let controls = if membership.role == FAMILY_ROLE_CHILD {
+            self.db
+                .get_parental_controls(membership.family_id, user_id)
+                .await
+                .map_err(map_db_error)?
+        } else {
+            None
         };
+        let exclude_explicit = controls.is_some_and(|c| !c.allow_explicit);
         let limit = if limit == 0 {
             DEFAULT_LIST_LIMIT
         } else {
@@ -327,12 +327,15 @@ impl FamilyService {
             return Err(Status::not_found("track not found"));
         }
 
-        if let Some(controls) = self
-            .db
-            .get_parental_controls(access.caller_family_id, user_id)
-            .await
-            .map_err(map_db_error)?
-        {
+        let controls = if access.caller_role == FAMILY_ROLE_CHILD {
+            self.db
+                .get_parental_controls(access.caller_family_id, user_id)
+                .await
+                .map_err(map_db_error)?
+        } else {
+            None
+        };
+        if let Some(controls) = controls {
             if !controls.allow_explicit && access.explicit {
                 return Err(Status::permission_denied(
                     "explicit tracks are disabled by parental controls",
@@ -599,6 +602,9 @@ fn map_db_error(error: FamilyDbError) -> Status {
             Status::failed_precondition("use LeaveFamily to remove yourself")
         }
         FamilyDbError::InvalidRole => Status::invalid_argument("invalid family role"),
+        FamilyDbError::TooManyInvites => Status::resource_exhausted(
+            "family has too many pending invites; wait for some to expire or be used",
+        ),
         FamilyDbError::Sqlx(error) => Status::internal(error.to_string()),
     }
 }
