@@ -412,8 +412,8 @@ mod tests {
     use crate::auth::oauth::OAuthVerifier;
     use crate::auth::passkey::PasskeyService;
     use crate::config::{
-        Config, JwtConfig, OAuthConfig, PasskeyConfig, RateLimitConfig, SelfHostConfig,
-        TelemetryConfig,
+        Config, JwtConfig, OAuthConfig, PasskeyConfig, RateLimitConfig, ScrobbleConfig,
+        SelfHostConfig, TelemetryConfig,
     };
     use crate::db::tests::test_db;
     use crate::db::{Database, ScannedLibraryTrack};
@@ -516,6 +516,7 @@ mod tests {
                 scan_on_startup: false,
                 rescan_interval_secs: 0,
             },
+            scrobble: ScrobbleConfig::default(),
         });
         let redis = fake_redis_store().await;
         let oauth = OAuthVerifier::new(OAuthConfig::default()).expect("oauth verifier");

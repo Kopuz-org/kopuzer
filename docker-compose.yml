@@ -11,7 +11,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Library)
+      - "50051:50051" # gRPC (Auth, Sync, RemoteControl, Jam, Library, Scrobble)
       - "8080:8080"   # HTTP (/healthz, /readyz, /metrics, OAuth callbacks)
     # Self-host music library (optional): mount a read-only music folder and set
     # SELF_HOST_MUSIC_DIR to the mount path inside the container (for example /music).
@@ -46,6 +46,17 @@ services:
       SELF_HOST_MUSIC_DIR: ${SELF_HOST_MUSIC_DIR:-}
       SELF_HOST_SCAN_ON_STARTUP: ${SELF_HOST_SCAN_ON_STARTUP:-true}
       SELF_HOST_RESCAN_INTERVAL_SECS: ${SELF_HOST_RESCAN_INTERVAL_SECS:-0}
+      # Opt-in scrobble relay (plaintext listen metadata only for enabled users)
+      SCROBBLE_RELAY_ENABLED: ${SCROBBLE_RELAY_ENABLED:-true}
+      LASTFM_API_KEY: ${LASTFM_API_KEY:-}
+      LASTFM_API_SECRET: ${LASTFM_API_SECRET:-}
+      LASTFM_BASE_URL: ${LASTFM_BASE_URL:-https://ws.audioscrobbler.com/2.0/}
+      LISTENBRAINZ_BASE_URL: ${LISTENBRAINZ_BASE_URL:-https://api.listenbrainz.org/1/submit-listens}
+      SCROBBLE_RETRY_BASE_SECS: ${SCROBBLE_RETRY_BASE_SECS:-30}
+      SCROBBLE_RETRY_MAX_SECS: ${SCROBBLE_RETRY_MAX_SECS:-21600}
+      SCROBBLE_MAX_ATTEMPTS: ${SCROBBLE_MAX_ATTEMPTS:-8}
+      SCROBBLE_WORKER_INTERVAL_SECS: ${SCROBBLE_WORKER_INTERVAL_SECS:-15}
+      SCROBBLE_BATCH_SIZE: ${SCROBBLE_BATCH_SIZE:-50}
       # Telemetry (default OFF; enable with OTEL_ENABLED=true and `--profile telemetry`)
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}

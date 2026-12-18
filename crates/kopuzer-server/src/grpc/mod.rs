@@ -4,6 +4,7 @@ pub mod auth;
 pub mod jam;
 pub mod library;
 pub mod remote;
+pub mod scrobble;
 pub mod sync;
 
 use std::sync::Arc;
