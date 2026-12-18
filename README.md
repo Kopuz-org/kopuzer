@@ -20,6 +20,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural spec
 - **Anywhere Remote Control (`RemoteControlService`):** Bidirectional device tunnels + Redis Pub/Sub relay so devices can control each other across any network with E2EE payloads.
 - **Listen-Together Jam Rooms (`JamService`):** Short invite codes, server-authoritative clock sync (`JamClockPing`/`JamClockPong`), portable cross-backend track descriptors, and collaborative or host-controlled playback policies.
 - **Web Player (gRPC-web):** A dependency-free browser client served at `/` on the HTTP listener using the same API over gRPC-web. Sign in, stream audio from a Locker or self-hosted library, inspect online devices and relay pre-encrypted commands, and create or join Jam rooms with playback, queue, and clock controls. Configure with `WEB_PLAYER_ENABLED` and `WEB_PLAYER_ALLOWED_ORIGINS`.
+- **Management Console:** `/admin` on the HTTP listener manages everything the signed-in account owns on this server: devices and passkeys, sync log size and pruning, encrypted backups, the self-host library and rescans, locker storage, uploads and stream links, family members, invites and parental controls, social privacy and friends, scrobble accounts and queue, listening recaps and shares, and metadata cache lookups. Sections for features the server does not run say so and name the setting that enables them.
 - **Observability (Default OFF):** OpenTelemetry OTLP trace exporter (`OTEL_ENABLED=false` by default) and Prometheus `/metrics` endpoint ready for Grafana, Tempo, and Prometheus.
 
 ## Quick Start (Docker Compose)
@@ -38,6 +39,7 @@ OTEL_ENABLED=true PROMETHEUS_METRICS_ENABLED=true docker compose --profile telem
 
 Endpoints:
 - Web player (open in a browser): `http://localhost:8080/`
+- Management console: `http://localhost:8080/admin`
 - gRPC: `localhost:50051`
 - HTTP health / OAuth callback: `http://localhost:8080/healthz`, `/readyz`, `/oauth/{provider}/callback`
 - Prometheus metrics (when enabled): `http://localhost:8080/metrics`
