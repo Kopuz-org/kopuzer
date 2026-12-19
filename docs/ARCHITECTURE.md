@@ -58,7 +58,7 @@ Kopuzer exposes two listeners:
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
 | `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC + HTTP/1.1 gRPC-web | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LockerService`, `FamilyService`, `MetadataService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1`, and gRPC-web browser access |
-| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page), public `/recap/{token}` and `/recap/{token}.svg` share cards, `/api/v1/hosted/...` (JSON/HTTP music hosting API), and the web player static assets (`/`, `/app.js`, `/styles.css`, `/favicon.ico`) |
+| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page), public `/recap/{token}` and `/recap/{token}.svg` share cards, `/api/v1/hosted/...` (JSON/HTTP music hosting API), and the web player bundle (`/`, `/player/*`, `/favicon.ico`) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
 
@@ -85,14 +85,16 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 
 ### Web Player, gRPC-web & CORS
 
-The server hosts a dependency-free browser client from the HTTP listener (`/`, `/app.js`, `/styles.css`, `/favicon.ico`) and exposes the same API over gRPC-web on the gRPC listener via `tonic-web`. The Tonic server enables HTTP/1.1 alongside HTTP/2 so existing native clients, health checks, and reflection keep working unchanged.
+The server hosts the web player from the HTTP listener (`/`, `/player/*`, `/favicon.ico`) and exposes the same API over gRPC-web on the gRPC listener via `tonic-web`. The player is a GPUI app compiled to `wasm32-unknown-unknown` (`crates/kopuzer-web`, its own Cargo workspace). It draws to one canvas through WebGPU, falling back to WebGL 2, with Inter and its icons embedded. It generates its protobuf types from `kopuzer-proto` with `prost` and speaks gRPC-web over `fetch`. The Tonic server enables HTTP/1.1 alongside HTTP/2 so existing native clients, health checks, and reflection keep working unchanged.
 
 - `WEB_PLAYER_ENABLED` (default `true`) controls whether the static web routes respond. When disabled they return `404`; the gRPC-web layer remains active.
 - `WEB_PLAYER_ALLOWED_ORIGINS` is a comma-separated CORS allowlist (default `*`). Methods `GET`, `POST`, `OPTIONS` are allowed with the gRPC-web headers (`content-type`, `authorization`, `x-grpc-web`, `x-user-agent`, `grpc-timeout`) and exposed trailer headers (`grpc-status`, `grpc-message`, `grpc-status-details-bin`).
 - The web client authenticates with bearer access tokens kept in `sessionStorage`, refreshes expired tokens once through `RefreshToken`, and never uses cookies. TLS terminates at the ingress in production; browser apps served over HTTPS must call an HTTPS gRPC-web endpoint.
-- Static responses carry a strict `Content-Security-Policy` allowing only self-hosted scripts/styles and `blob:` media, plus `Cache-Control: no-cache`.
+- `WEB_PLAYER_DIR` names the built bundle (`scripts/build-web.sh`). The hub reads it once at startup and serves the `.br` or `.gz` copy the browser accepts, with an `x-uncompressed-length` header for the loader's progress bar. Without a bundle, `/` serves a page explaining how to build one.
+- Player responses carry a `Content-Security-Policy` that allows only self-hosted scripts plus `wasm-unsafe-eval`. Styles may be inline, because GPUI styles its canvas and IME textarea. Media may come from `blob:` and the hub. Responses also send `Cache-Control: no-cache`.
 - The browser uses the unary/server-streaming Jam RPCs `SendJamFrame` and `WatchJamRoom` because gRPC-web does not support bidirectional streams. Playback controls, queue mutations, presence, policy enforcement, and clock synchronization match `JamStream`. Locker (`LockerService`), self-hosted library (`LibraryService`), and public room discovery (`SocialService`) calls are made by method path and show an unavailable notice when those optional services are not registered.
-- The web player UI supports login/register, Locker and self-host library playback through streamed `StreamTrack` chunks, online device listing with pre-encrypted remote command relay, and Jam room creation, joining, queue/playback control, and clock ping display.
+- Locker tracks play from a signed `/api/v1/hosted/tracks/{id}/stream-url`, so the browser seeks with range requests. Self-hosted tracks are buffered from `LibraryService/StreamTrack` before they play.
+- Jam tracks the player enqueues carry `source_hints` (`kopuzer.locker` or `kopuzer.library` mapped to the track id). With "Listen in this tab" on, the player matches the room's current track by hint, or else by title and artist. It plays the match at the room's playhead, projected onto the hub clock from the lowest-latency `JamClockPing`, and corrects drift over 750 ms.
 
 ### Management Console
 
