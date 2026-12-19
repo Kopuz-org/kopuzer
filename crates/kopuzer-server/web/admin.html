@@ -4,40 +4,48 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#0b0b0f">
+  <meta name="theme-color" content="#000000">
   <title>Kopuzer Console</title>
+  <link rel="preload" href="/admin/fonts/Inter-Regular.ttf" as="font" type="font/ttf" crossorigin>
   <link rel="stylesheet" href="/admin.css">
   <script src="/admin.js" defer></script>
 </head>
 <body>
   <div class="shell">
-    <header class="topbar">
-      <a class="brand" href="/admin">
-        <span class="brand-mark" aria-hidden="true">K</span>
-        <span class="brand-name">Kopuzer <span class="brand-sub">Console</span></span>
-      </a>
-      <div id="session" class="session" hidden>
-        <span id="session-name" class="session-name"></span>
-        <a class="btn btn-ghost" href="/">Web player</a>
-        <button id="logout" class="btn btn-ghost" type="button">Sign out</button>
-      </div>
-    </header>
-
     <section id="auth" class="auth" hidden aria-labelledby="auth-title">
-      <form id="auth-form" class="card auth-card" novalidate>
-        <h1 id="auth-title">Sign in to manage Kopuzer</h1>
-        <p class="muted">Manage your account, devices, storage, family and integrations on this server. Uses the same account as the Kopuz apps.</p>
-        <label class="field"><span>Email</span><input id="auth-email" type="email" autocomplete="email" required></label>
+      <form id="auth-form" class="auth-card" novalidate>
+        <span class="brand-mark" data-icon="note" aria-hidden="true"></span>
+        <div>
+          <h1 id="auth-title">Kopuzer Console</h1>
+          <p class="muted">Devices, storage, family, sharing and integrations for your account on this hub. Sign in with your Kopuz account.</p>
+        </div>
+        <label class="field"><span>Email</span><input id="auth-email" type="email" autocomplete="email" placeholder="you@example.com" required></label>
         <label class="field"><span>Password</span><input id="auth-password" type="password" autocomplete="current-password" required></label>
         <p id="auth-error" class="notice notice-error" role="alert" hidden></p>
         <button id="auth-submit" class="btn btn-primary" type="submit">Sign in</button>
-        <p class="muted small">Server: <code id="auth-endpoint"></code></p>
+        <div class="auth-foot">
+          <a href="/">Open the web player</a>
+          <code id="auth-endpoint"></code>
+        </div>
       </form>
     </section>
 
     <div id="app" class="layout" hidden>
       <nav class="sidebar" aria-label="Sections">
+        <a class="brand" href="/admin">
+          <span class="brand-mark" data-icon="note" aria-hidden="true"></span>
+          <span class="brand-name">Kopuzer <span class="brand-sub">Console</span></span>
+        </a>
         <ul id="nav" class="nav"></ul>
+        <a class="player-link" href="/"><span data-icon="headphones" aria-hidden="true"></span>Open the player</a>
+        <div id="session" class="session" hidden>
+          <span id="session-avatar" class="avatar" aria-hidden="true"></span>
+          <span class="session-who">
+            <span id="session-name" class="session-name"></span>
+            <span id="session-host" class="session-sub"></span>
+          </span>
+          <button id="logout" class="icon-btn" type="button" title="Sign out" aria-label="Sign out"><span data-icon="logout" aria-hidden="true"></span></button>
+        </div>
       </nav>
       <main id="view" class="view" tabindex="-1"></main>
     </div>

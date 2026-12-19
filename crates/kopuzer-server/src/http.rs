@@ -22,6 +22,25 @@ use crate::web_player::Bundle;
 const ADMIN_HTML: &str = include_str!("../web/admin.html");
 const ADMIN_JS: &str = include_str!("../web/admin.js");
 const ADMIN_CSS: &str = include_str!("../web/admin.css");
+/// The console uses the player's Inter, so both pages read as one product.
+const ADMIN_FONTS: [(&str, &[u8]); 4] = [
+    (
+        "Inter-Regular.ttf",
+        include_bytes!("../../kopuzer-web/assets/fonts/Inter-Regular.ttf"),
+    ),
+    (
+        "Inter-Medium.ttf",
+        include_bytes!("../../kopuzer-web/assets/fonts/Inter-Medium.ttf"),
+    ),
+    (
+        "Inter-SemiBold.ttf",
+        include_bytes!("../../kopuzer-web/assets/fonts/Inter-SemiBold.ttf"),
+    ),
+    (
+        "Inter-Bold.ttf",
+        include_bytes!("../../kopuzer-web/assets/fonts/Inter-Bold.ttf"),
+    ),
+];
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' http: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 pub fn router(state: AppState) -> Router {
@@ -78,6 +97,7 @@ fn web_assets_router(enabled: bool, bundle: Option<Arc<Bundle>>) -> Router {
             .route("/admin/", get(serve_admin))
             .route("/admin.js", get(serve_admin_js))
             .route("/admin.css", get(serve_admin_css))
+            .route("/admin/fonts/{file}", get(serve_admin_font))
     } else {
         Router::new()
             .route("/", get(web_not_found))
@@ -87,6 +107,7 @@ fn web_assets_router(enabled: bool, bundle: Option<Arc<Bundle>>) -> Router {
             .route("/admin/", get(web_not_found))
             .route("/admin.js", get(web_not_found))
             .route("/admin.css", get(web_not_found))
+            .route("/admin/fonts/{file}", get(web_not_found))
     }
 }
 
@@ -115,6 +136,21 @@ async fn serve_admin_js() -> Response {
 
 async fn serve_admin_css() -> Response {
     static_asset(ADMIN_CSS, "text/css; charset=utf-8")
+}
+
+async fn serve_admin_font(Path(file): Path<String>) -> Response {
+    match ADMIN_FONTS.iter().find(|(name, _)| *name == file) {
+        Some((_, bytes)) => (
+            [
+                (header::CONTENT_TYPE, "font/ttf"),
+                (header::CACHE_CONTROL, "public, max-age=604800"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            *bytes,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
 }
 
 async fn favicon() -> Response {
@@ -702,6 +738,21 @@ mod tests {
                 "{uri}"
             );
         }
+        let font = get("/admin/fonts/Inter-Regular.ttf").await;
+        assert_eq!(font.status(), StatusCode::OK);
+        assert_eq!(
+            font.headers().get(header::CONTENT_TYPE).unwrap(),
+            "font/ttf"
+        );
+        assert_eq!(
+            get("/admin/fonts/../admin.js").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("/admin/fonts/nope.ttf").await.status(),
+            StatusCode::NOT_FOUND
+        );
+
         // The console must load its own assets so the CSP allows them.
         assert!(ADMIN_HTML.contains(r#"src="/admin.js""#));
         assert!(ADMIN_HTML.contains(r#"href="/admin.css""#));
