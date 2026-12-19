@@ -193,7 +193,9 @@ impl Render for LoginView {
             .bg(theme::bg())
             .child(
                 div()
-                    .w(px(380.))
+                    .w_full()
+                    .max_w(px(428.))
+                    .px(px(24.))
                     .flex()
                     .flex_col()
                     .gap(px(28.))

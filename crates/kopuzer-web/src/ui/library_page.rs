@@ -36,6 +36,7 @@ pub struct LibraryPage {
     visible: Rc<Vec<Rc<Track>>>,
     scroll: UniformListScrollHandle,
     selected: Option<SharedString>,
+    compact: bool,
 }
 
 const ROW: f32 = 52.;
@@ -66,6 +67,7 @@ impl LibraryPage {
             visible: Rc::default(),
             scroll: UniformListScrollHandle::new(),
             selected: None,
+            compact: false,
         };
         this.recompute(cx);
         this
@@ -196,14 +198,15 @@ impl LibraryPage {
             )
             .collect();
         let loading = library.loading();
+        let compact = self.compact;
 
         div()
             .flex()
             .flex_col()
-            .gap(px(20.))
-            .px(px(32.))
-            .pt(px(28.))
-            .pb(px(16.))
+            .gap(px(if compact { 14. } else { 20. }))
+            .px(px(if compact { 16. } else { 32. }))
+            .pt(px(if compact { 18. } else { 28. }))
+            .pb(px(if compact { 10. } else { 16. }))
             .child(
                 div()
                     .flex()
@@ -217,7 +220,7 @@ impl LibraryPage {
                             .gap(px(4.))
                             .child(
                                 div()
-                                    .text_size(px(28.))
+                                    .text_size(px(if compact { 24. } else { 28. }))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::text())
                                     .child("Library"),
@@ -229,40 +232,95 @@ impl LibraryPage {
                                     .child(summary),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(
-                                widgets::button("shuffle-all", "Shuffle", Tone::Secondary)
-                                    .when(!has_tracks, |b| b.opacity(0.4).cursor_default())
-                                    .child(icon("shuffle").size(px(14.)).text_color(theme::text()))
-                                    .on_click(cx.listener(|this, _, _, cx| this.shuffle_all(cx))),
-                            )
-                            .child(
-                                widgets::button("play-all", "Play", Tone::Primary)
-                                    .when(!has_tracks, |b| b.opacity(0.4).cursor_default())
-                                    .child(
-                                        icon("play").size(px(12.)).text_color(theme::accent_text()),
-                                    )
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.play_visible(0, cx)),
-                                    ),
-                            ),
-                    ),
+                    .when(compact, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    icon_button("refresh-library-compact", "refresh", 40.)
+                                        .when(loading, |b| b.opacity(0.4))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.library
+                                                .update(cx, |library, cx| library.refresh(cx))
+                                        })),
+                                )
+                                .child(
+                                    icon_button("shuffle-all-compact", "shuffle", 40.)
+                                        .when(!has_tracks, |b| b.opacity(0.4))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.shuffle_all(cx)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("play-all-compact")
+                                        .size(px(44.))
+                                        .rounded(px(22.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(theme::accent())
+                                        .when(!has_tracks, |b| b.opacity(0.4))
+                                        .child(
+                                            icon("play")
+                                                .size(px(18.))
+                                                .text_color(theme::accent_text()),
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.play_visible(0, cx)),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(!compact, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(
+                                    widgets::button("shuffle-all", "Shuffle", Tone::Secondary)
+                                        .when(!has_tracks, |b| b.opacity(0.4).cursor_default())
+                                        .child(
+                                            icon("shuffle").size(px(14.)).text_color(theme::text()),
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.shuffle_all(cx)),
+                                        ),
+                                )
+                                .child(
+                                    widgets::button("play-all", "Play", Tone::Primary)
+                                        .when(!has_tracks, |b| b.opacity(0.4).cursor_default())
+                                        .child(
+                                            icon("play")
+                                                .size(px(12.))
+                                                .text_color(theme::accent_text()),
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.play_visible(0, cx)),
+                                        ),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(div().w(px(340.)).child(widgets::field(
-                        &self.search,
-                        Some("search"),
-                        None,
-                        window,
-                        cx,
-                    )))
+                    .when(compact, |d| d.flex_col().items_stretch().gap(px(10.)))
+                    .when(!compact, |d| d.items_center().gap(px(12.)))
+                    .child(
+                        div()
+                            .when(compact, |d| d.w_full())
+                            .when(!compact, |d| d.w(px(340.)))
+                            .child(widgets::field(
+                                &self.search,
+                                Some("search"),
+                                None,
+                                window,
+                                cx,
+                            )),
+                    )
                     .child(div().flex().gap(px(6.)).children(filters.into_iter().map(
                         |(filter, name)| {
                             let active = self.filter == filter;
@@ -288,14 +346,15 @@ impl LibraryPage {
                                 .child(name)
                         },
                     )))
-                    .child(div().flex_1())
-                    .child(
-                        icon_button("refresh-library", "refresh", 32.)
-                            .when(loading, |b| b.opacity(0.4))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.library.update(cx, |library, cx| library.refresh(cx))
-                            })),
-                    ),
+                    .when(!compact, |d| {
+                        d.child(div().flex_1()).child(
+                            icon_button("refresh-library", "refresh", 32.)
+                                .when(loading, |b| b.opacity(0.4))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.library.update(cx, |library, cx| library.refresh(cx))
+                                })),
+                        )
+                    }),
             )
     }
 
@@ -422,6 +481,7 @@ impl LibraryPage {
         let following = player.following();
         let selected = self.selected.clone();
         let view = cx.entity();
+        let compact = self.compact;
 
         div()
             .flex_1()
@@ -436,7 +496,7 @@ impl LibraryPage {
                         .child(widgets::notice(failures.join(" · "), true)),
                 )
             })
-            .child(self.column_header(cx))
+            .when(!self.compact, |d| d.child(self.column_header(cx)))
             .child(
                 uniform_list("tracks", visible.len(), move |range, _, cx| {
                     range
@@ -444,6 +504,10 @@ impl LibraryPage {
                             let track = visible[index].clone();
                             let is_current = current.as_ref() == Some(&track.key);
                             let is_selected = selected.as_ref() == Some(&track.key);
+                            if compact {
+                                return compact_row(index, &track, is_current, playing, &view)
+                                    .into_any_element();
+                            }
                             track_row(
                                 index,
                                 &track,
@@ -454,16 +518,94 @@ impl LibraryPage {
                                 &view,
                                 cx,
                             )
+                            .into_any_element()
                         })
                         .collect()
                 })
                 .track_scroll(&self.scroll)
                 .flex_1()
-                .px(px(20.))
+                .px(px(if compact { 8. } else { 20. }))
                 .pb(px(24.)),
             )
             .into_any_element()
     }
+}
+
+/// A phone-width row: cover, title and artist, duration. Tapping plays from here.
+fn compact_row(
+    index: usize,
+    track: &Rc<Track>,
+    is_current: bool,
+    playing: bool,
+    view: &Entity<LibraryPage>,
+) -> impl IntoElement + use<> {
+    let view = view.clone();
+    div()
+        .id(track.key.clone())
+        .w_full()
+        .h(px(60.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .rounded(px(8.))
+        .when(is_current, |d| d.bg(theme::accent_wash()))
+        .on_click(move |_: &ClickEvent, _, cx| {
+            view.update(cx, |page, cx| page.play_visible(index, cx));
+        })
+        .child(widgets::cover(
+            &format!("{}{}", track.artist, track.album),
+            &track.album_or_title(),
+            44.,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_current {
+                            theme::accent()
+                        } else {
+                            theme::text()
+                        })
+                        .child(track.title.clone()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .text_color(theme::text_subtle())
+                        .child(if track.album.trim().is_empty() {
+                            track.artist_or_unknown()
+                        } else {
+                            format!("{} · {}", track.artist_or_unknown(), track.album).into()
+                        }),
+                ),
+        )
+        .child(if is_current && playing {
+            icon("volume")
+                .size(px(16.))
+                .text_color(theme::accent())
+                .into_any_element()
+        } else {
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(theme::text_faint())
+                .child(if track.duration_ms > 0 {
+                    format::duration(track.duration_ms)
+                } else {
+                    String::new()
+                })
+                .into_any_element()
+        })
 }
 
 fn lower(s: &str) -> String {
@@ -669,6 +811,7 @@ impl Track {
 
 impl Render for LibraryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.compact = widgets::compact(window);
         div()
             .size_full()
             .flex()

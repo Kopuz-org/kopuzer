@@ -314,7 +314,7 @@ impl Render for DevicesPage {
             .child(
                 div()
                     .max_w(px(880.))
-                    .px(px(32.))
+                    .px(px(if widgets::compact(window) { 16. } else { 32. }))
                     .py(px(28.))
                     .flex()
                     .flex_col()

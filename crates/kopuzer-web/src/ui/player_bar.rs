@@ -15,12 +15,33 @@ pub enum BarEvent {
     ShowCurrent,
 }
 
+/// What the bar shows, worked out once and drawn as the desktop bar, the mini player or the full view.
+struct Snap {
+    title: Option<SharedString>,
+    artist: SharedString,
+    key: String,
+    duration: u64,
+    position: u64,
+    fraction: f32,
+    playing: bool,
+    can_control: bool,
+    has_next: bool,
+    in_jam: bool,
+    shuffle: bool,
+    repeat: Repeat,
+    status: Option<(String, bool)>,
+    seek_drag: Rc<std::cell::Cell<Option<f32>>>,
+    on_seek: widgets::SliderChange,
+}
+
 impl gpui::EventEmitter<BarEvent> for PlayerBar {}
 
 pub struct PlayerBar {
     player: Entity<Player>,
     jam: Entity<Jam>,
     pub queue_open: bool,
+    /// The full-screen now-playing view on narrow screens.
+    pub expanded: bool,
 }
 
 impl PlayerBar {
@@ -31,12 +52,13 @@ impl PlayerBar {
             player,
             jam,
             queue_open: false,
+            expanded: false,
         }
     }
 }
 
 impl Render for PlayerBar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let player = self.player.read(cx);
         let jam = self.jam.read(cx);
         let in_jam = jam.listening && jam.room.is_some();
@@ -142,6 +164,31 @@ impl Render for PlayerBar {
         } else {
             player.has_next()
         };
+
+        if widgets::compact(window) {
+            let snap = Snap {
+                title,
+                artist,
+                key,
+                duration,
+                position: shown_position,
+                fraction,
+                playing,
+                can_control,
+                has_next,
+                in_jam,
+                shuffle,
+                repeat,
+                status,
+                seek_drag,
+                on_seek,
+            };
+            return if self.expanded {
+                self.full(snap, cx).into_any_element()
+            } else {
+                self.mini(snap, cx).into_any_element()
+            };
+        }
 
         let toggle_button = div()
             .id("toggle")
@@ -395,15 +442,367 @@ impl Render for PlayerBar {
                         on_volume,
                     ))),
             )
+            .into_any_element()
+    }
+}
+
+impl PlayerBar {
+    fn toggle(&mut self, in_jam: bool, cx: &mut Context<Self>) {
+        if in_jam {
+            self.jam.update(cx, |jam, cx| jam.toggle(cx));
+        } else {
+            self.player.update(cx, |player, cx| player.toggle(cx));
+        }
+    }
+
+    fn skip(&mut self, in_jam: bool, forward: bool, cx: &mut Context<Self>) {
+        match (in_jam, forward) {
+            (true, true) => self.jam.update(cx, |jam, cx| jam.skip(1, cx)),
+            (true, false) => self.jam.update(cx, |jam, cx| jam.skip(-1, cx)),
+            (false, true) => self.player.update(cx, |p, cx| p.next(cx)),
+            (false, false) => self.player.update(cx, |p, cx| p.previous(cx)),
+        }
+    }
+
+    /// The narrow-screen bar: a progress line, the track and play/next. Tapping it opens the full view.
+    fn mini(&mut self, snap: Snap, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let Snap {
+            title,
+            artist,
+            key,
+            fraction,
+            playing,
+            can_control,
+            has_next,
+            in_jam,
+            status,
+            ..
+        } = snap;
+        let has_track = title.is_some();
+        div()
+            .id("mini-player")
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(theme::raised())
+            .border_t_1()
+            .border_color(theme::border())
+            .when(has_track, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    this.expanded = true;
+                    cx.notify();
+                }))
+            })
+            .child(
+                div().h(px(2.)).w_full().bg(theme::active()).child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(fraction.clamp(0., 1.)))
+                        .bg(theme::accent()),
+                ),
+            )
+            .child(
+                div()
+                    .h(px(64.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(match &title {
+                        Some(title) => cover(&key, title, 44.).into_any_element(),
+                        None => div()
+                            .size(px(44.))
+                            .flex_none()
+                            .rounded(px(6.))
+                            .bg(theme::hover())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("note").size(px(18.)).text_color(theme::text_faint()))
+                            .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if has_track {
+                                        theme::text()
+                                    } else {
+                                        theme::text_faint()
+                                    })
+                                    .child(
+                                        title
+                                            .clone()
+                                            .unwrap_or_else(|| "Pick something to play".into()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(match &status {
+                                        Some((_, true)) => theme::danger(),
+                                        _ if in_jam => theme::accent(),
+                                        _ => theme::text_subtle(),
+                                    })
+                                    .child(match &status {
+                                        Some((text, _)) => SharedString::from(text.clone()),
+                                        None if in_jam => {
+                                            format!("Listening together · {artist}").into()
+                                        }
+                                        None => artist.clone(),
+                                    }),
+                            ),
+                    )
+                    .when(has_track, |d| {
+                        d.child(
+                            widgets::icon_toggle(
+                                "mini-toggle",
+                                if playing { "pause" } else { "play" },
+                                44.,
+                                false,
+                            )
+                            .when(!can_control, |b| b.opacity(0.35))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle(in_jam, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_button("mini-next", "next", 40.)
+                                .when(!(can_control && has_next), |b| b.opacity(0.35))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.skip(in_jam, true, cx);
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    /// The full-screen now-playing view on narrow screens.
+    fn full(&mut self, snap: Snap, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let Snap {
+            title,
+            artist,
+            key,
+            duration,
+            position,
+            fraction,
+            playing,
+            can_control,
+            has_next,
+            in_jam,
+            shuffle,
+            repeat,
+            status,
+            seek_drag,
+            on_seek,
+        } = snap;
+        let title = title.unwrap_or_default();
+        let (deep, _) = theme::cover_stops(format::hue(&key));
+        div()
+            .id("now-playing-full")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(gpui::linear_gradient(
+                180.,
+                gpui::linear_color_stop(deep, 0.),
+                gpui::linear_color_stop(theme::bg(), 0.75),
+            ))
+            .px(px(24.))
+            .pt(px(12.))
+            .pb(px(32.))
+            .gap(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        icon_button("collapse", "chevron-down", 40.).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.expanded = false;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_muted())
+                            .child(if in_jam {
+                                "LISTENING TOGETHER"
+                            } else {
+                                "NOW PLAYING"
+                            }),
+                    )
+                    .child(
+                        widgets::icon_toggle("full-queue", "queue", 40., self.queue_open).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.expanded = false;
+                                cx.emit(BarEvent::ToggleQueue);
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(cover(&key, &title, 280.).rounded(px(16.))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(15.))
+                            .text_color(theme::text_muted())
+                            .child(artist),
+                    )
+                    .when_some(status, |d, (text, danger)| {
+                        d.child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(if danger {
+                                    theme::danger()
+                                } else {
+                                    theme::text_subtle()
+                                })
+                                .child(text),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(slider(
+                        "full-seek",
+                        fraction,
+                        None,
+                        seek_drag,
+                        duration > 0 && can_control,
+                        on_seek,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(px(12.))
+                            .text_color(theme::text_subtle())
+                            .child(format::duration(position))
+                            .child(if duration > 0 {
+                                format::duration(duration)
+                            } else {
+                                "-:--".into()
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        widgets::icon_toggle("full-shuffle", "shuffle", 44., shuffle)
+                            .when(in_jam, |b| b.opacity(0.25))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !in_jam {
+                                    this.player.update(cx, |p, cx| p.toggle_shuffle(cx));
+                                }
+                            })),
+                    )
+                    .child(
+                        icon_button("full-prev", "previous", 52.)
+                            .when(!can_control, |b| b.opacity(0.35))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.skip(in_jam, false, cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("full-toggle")
+                            .size(px(68.))
+                            .rounded(px(34.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(theme::text())
+                            .when(!can_control, |d| d.opacity(0.35))
+                            .child(
+                                icon(if playing { "pause" } else { "play" })
+                                    .size(px(26.))
+                                    .text_color(theme::bg()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(in_jam, cx))),
+                    )
+                    .child(
+                        icon_button("full-next", "next", 52.)
+                            .when(!(can_control && has_next), |b| b.opacity(0.35))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.skip(in_jam, true, cx)),
+                            ),
+                    )
+                    .child(
+                        widgets::icon_toggle(
+                            "full-repeat",
+                            if repeat == Repeat::One {
+                                "repeat-one"
+                            } else {
+                                "repeat"
+                            },
+                            44.,
+                            repeat != Repeat::Off,
+                        )
+                        .when(in_jam, |b| b.opacity(0.25))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !in_jam {
+                                this.player.update(cx, |p, cx| p.cycle_repeat(cx));
+                            }
+                        })),
+                    ),
+            )
     }
 }
 
 /// The side panel listing what plays next: the local queue, or the room's queue in a Jam.
-pub fn queue_panel(
+pub fn queue_panel<F: Fn(&mut Window, &mut gpui::App) + 'static>(
     player: &Entity<Player>,
     jam: &Entity<Jam>,
+    compact: bool,
+    on_close: F,
     cx: &mut gpui::App,
-) -> impl IntoElement + use<> {
+) -> impl IntoElement + use<F> {
     let jam_state = jam.read(cx);
     let in_jam = jam_state.listening && jam_state.room.is_some();
     let mut rows: Vec<gpui::AnyElement> = Vec::new();
@@ -464,8 +863,9 @@ pub fn queue_panel(
                 .on_click(move |_, _, cx| jump.update(cx, |p, cx| p.jump_to(position, cx)))
                 .child(
                     icon_button(SharedString::from(format!("q-rm-{position}")), "close", 26.)
-                        .invisible()
-                        .group_hover("queue-row", |s| s.visible())
+                        .when(!compact, |b| {
+                            b.invisible().group_hover("queue-row", |s| s.visible())
+                        })
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             remove.update(cx, |p, cx| p.remove_upcoming(position, cx));
@@ -479,13 +879,13 @@ pub fn queue_panel(
     let clear_player = player.clone();
 
     div()
-        .w(px(320.))
+        .when(compact, |d| d.w_full())
+        .when(!compact, |d| d.w(px(320.)).border_l_1())
         .flex_none()
         .h_full()
         .flex()
         .flex_col()
         .bg(theme::sidebar())
-        .border_l_1()
         .border_color(theme::border())
         .child(
             div()
@@ -502,6 +902,7 @@ pub fn queue_panel(
                         .text_color(theme::text())
                         .child(if in_jam { "Room queue" } else { "Queue" }),
                 )
+                .child(div().flex_1())
                 .when(!in_jam && count > 0, |d| {
                     d.child(
                         div()
@@ -514,6 +915,13 @@ pub fn queue_panel(
                             .on_click(move |_, _, cx| {
                                 clear_player.update(cx, |p, cx| p.clear_upcoming(cx))
                             }),
+                    )
+                })
+                .when(compact, |d| {
+                    d.child(
+                        icon_button("close-queue", "close", 36.)
+                            .ml(px(8.))
+                            .on_click(move |_, window, cx| on_close(window, cx)),
                     )
                 }),
         )

@@ -28,6 +28,7 @@ pub struct JamPage {
     policy: Policy,
     public: bool,
     play_next: bool,
+    compact: bool,
 }
 
 const POLICIES: [(Policy, &str, &str); 3] = [
@@ -84,6 +85,7 @@ impl JamPage {
             policy: Policy::HostTransportSharedQueue,
             public: false,
             play_next: false,
+            compact: false,
         }
     }
 
@@ -120,6 +122,7 @@ impl JamPage {
             .child(
                 div()
                     .flex()
+                    .when(self.compact, |d| d.flex_col())
                     .gap(px(16.))
                     .child(
                         card()
@@ -190,7 +193,7 @@ impl JamPage {
                     )
                     .child(
                         card()
-                            .w(px(320.))
+                            .when(!self.compact, |d| d.w(px(320.)))
                             .flex_none()
                             .p(px(24.))
                             .gap(px(18.))
@@ -297,6 +300,7 @@ impl JamPage {
             .child(
                 div()
                     .flex()
+                    .when(self.compact, |d| d.flex_col())
                     .items_start()
                     .justify_between()
                     .gap(px(16.))
@@ -377,6 +381,7 @@ impl JamPage {
             .child(
                 div()
                     .flex()
+                    .when(self.compact, |d| d.flex_col())
                     .gap(px(16.))
                     .child(
                         card()
@@ -463,6 +468,7 @@ impl JamPage {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(12.))
+                                    .flex_wrap()
                                     .child(
                                         div()
                                             .flex()
@@ -527,7 +533,7 @@ impl JamPage {
                     )
                     .child(
                         card()
-                            .w(px(260.))
+                            .when(!self.compact, |d| d.w(px(260.)))
                             .flex_none()
                             .p(px(20.))
                             .gap(px(12.))
@@ -539,8 +545,9 @@ impl JamPage {
             .child(
                 div()
                     .flex()
+                    .when(self.compact, |d| d.flex_col().items_stretch())
+                    .when(!self.compact, |d| d.items_start())
                     .gap(px(16.))
-                    .items_start()
                     .child(self.room_queue(&playback, can_control, &user_id, is_host, cx))
                     .when(can_queue, |d| d.child(self.add_tracks(window, cx))),
             )
@@ -555,6 +562,7 @@ impl JamPage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let current = playback.current_index as usize;
+        let compact = self.compact;
         card()
             .flex_1()
             .min_w_0()
@@ -679,8 +687,9 @@ impl JamPage {
                                         "close",
                                         26.,
                                     )
-                                    .invisible()
-                                    .group_hover("room-q", |s| s.visible())
+                                    .when(!compact, |b| {
+                                        b.invisible().group_hover("room-q", |s| s.visible())
+                                    })
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -708,7 +717,7 @@ impl JamPage {
         let play_next = self.play_next;
 
         card()
-            .w(px(380.))
+            .when(!self.compact, |d| d.w(px(380.)))
             .flex_none()
             .p(px(16.))
             .gap(px(12.))
@@ -968,6 +977,7 @@ fn public_room_row(
 
 impl Render for JamPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.compact = widgets::compact(window);
         let room = self.jam.read(cx).room.clone();
         let inner = match room {
             Some(room) => self.room(room, window, cx).into_any_element(),
@@ -977,6 +987,12 @@ impl Render for JamPage {
             .id("jam-scroll")
             .size_full()
             .overflow_y_scroll()
-            .child(div().max_w(px(1100.)).px(px(32.)).py(px(28.)).child(inner))
+            .child(
+                div()
+                    .max_w(px(1100.))
+                    .px(px(if self.compact { 16. } else { 32. }))
+                    .py(px(if self.compact { 18. } else { 28. }))
+                    .child(inner),
+            )
     }
 }

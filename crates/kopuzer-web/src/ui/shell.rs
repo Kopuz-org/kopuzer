@@ -502,6 +502,101 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// The narrow-screen replacement for the sidebar.
+    fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let jam_badge = self.jam.read(cx).room.is_some();
+        let tab =
+            |page: Page, icon_name: &'static str, label: &'static str, cx: &mut Context<Self>| {
+                let active = self.page == page;
+                let color = if active {
+                    theme::accent()
+                } else {
+                    theme::text_subtle()
+                };
+                div()
+                    .id(SharedString::from(format!("tab-{label}")))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.))
+                    .h_full()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.page = page;
+                        this.queue_open = false;
+                        this.bar.update(cx, |bar, cx| {
+                            bar.queue_open = false;
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .child(icon(icon_name).size(px(22.)).text_color(color))
+                            .when(page == Page::Jam && jam_badge, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(-2.))
+                                        .right(px(-4.))
+                                        .size(px(8.))
+                                        .rounded(px(4.))
+                                        .bg(theme::accent()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color)
+                            .child(label),
+                    )
+            };
+        div()
+            .flex_none()
+            .h(px(60.))
+            .flex()
+            .bg(theme::sidebar())
+            .border_t_1()
+            .border_color(theme::border())
+            .child(tab(Page::Library, "library", "Library", cx))
+            .child(tab(Page::Jam, "jam", "Jam", cx))
+            .child(tab(Page::Devices, "devices", "Devices", cx))
+            .child(
+                div()
+                    .id("tab-sign-out")
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.))
+                    .h_full()
+                    .on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.session.update(cx, |s, cx| s.sign_out(cx))
+                        }),
+                    )
+                    .child(
+                        icon("logout")
+                            .size(px(22.))
+                            .text_color(theme::text_subtle()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_subtle())
+                            .child("Sign out"),
+                    ),
+            )
+    }
+}
+
 fn shortcut(key: &'static str, label: &'static str) -> impl IntoElement {
     div()
         .flex()
@@ -526,15 +621,24 @@ impl Focusable for Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = widgets::compact(window);
+        let expanded = compact && self.bar.read(cx).expanded;
         let page: AnyView = match self.page {
             Page::Library => self.library_page.clone().into(),
             Page::Jam => self.jam_page.clone().into(),
             Page::Devices => self.devices_page.clone().into(),
         };
-        let queue = self
-            .queue_open
-            .then(|| queue_panel(&self.player, &self.jam, cx));
+        let this = cx.entity();
+        let queue = self.queue_open.then(|| {
+            queue_panel(
+                &self.player,
+                &self.jam,
+                compact,
+                move |_, cx| this.update(cx, |this, cx| this.toggle_queue(cx)),
+                cx,
+            )
+        });
         let toast = self.toast.as_ref().map(|(text, _)| text.clone());
 
         div()
@@ -552,16 +656,37 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .bg(theme::bg())
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(self.sidebar(cx))
-                    .child(div().flex_1().min_w_0().h_full().child(page))
-                    .children(queue),
-            )
-            .child(self.bar.clone())
+            .map(|d| {
+                if compact {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            .child(div().size_full().child(page))
+                            .when_some(queue, |d, queue| {
+                                d.child(div().absolute().inset_0().flex().child(queue))
+                            }),
+                    )
+                    .when(!expanded, |d| {
+                        d.child(self.bar.clone()).child(self.tab_bar(cx))
+                    })
+                    .when(expanded, |d| {
+                        d.child(div().absolute().inset_0().child(self.bar.clone()))
+                    })
+                } else {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .child(self.sidebar(cx))
+                            .child(div().flex_1().min_w_0().h_full().child(page))
+                            .children(queue),
+                    )
+                    .child(self.bar.clone())
+                }
+            })
             .when_some(toast, |d, toast| {
                 d.child(
                     div()

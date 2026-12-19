@@ -13,6 +13,11 @@ use crate::format;
 use crate::ui::input::TextInput;
 use crate::ui::theme;
 
+/// Phone-width layouts: a bottom tab bar, compact rows and a full-screen player.
+pub fn compact(window: &Window) -> bool {
+    window.viewport_size().width < px(760.)
+}
+
 pub fn icon(name: &'static str) -> gpui::Svg {
     svg()
         .path(SharedString::new_static(icon_path(name)))
