@@ -27,10 +27,17 @@ RUN cargo build --release --bin kopuzer
 
 # The GPUI web player, compiled to wasm; it has its own Cargo workspace and lockfile.
 FROM rust:1-slim-bookworm AS web
+ARG BINARYEN_VERSION=124
+# Debian's binaryen (108) breaks wasm-bindgen's reference-types table, so take a release build.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    binaryen \
     brotli \
+    ca-certificates \
+    curl \
     && rm -rf /var/lib/apt/lists/* \
+    && arch="$(uname -m)" \
+    && curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-${arch}-linux.tar.gz" \
+    | tar xz -C /opt \
+    && ln -s "/opt/binaryen-version_${BINARYEN_VERSION}/bin/wasm-opt" /usr/local/bin/wasm-opt \
     && rustup target add wasm32-unknown-unknown \
     && cargo install wasm-bindgen-cli --version 0.2.130 --locked
 WORKDIR /app

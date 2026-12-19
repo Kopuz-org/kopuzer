@@ -98,7 +98,7 @@ Errors use a consistent JSON envelope: `{"error": {"code": "not_found", "message
 
 The web player talks to the gRPC listener over gRPC-web, defaulting to `http://<host>:50051` when served from port `8080`. Override the endpoint with `?grpc=https://grpc.example.com` when the browser reaches Kopuzer through a different ingress path. Set `WEB_PLAYER_ENABLED=false` to hide the static client and `WEB_PLAYER_ALLOWED_ORIGINS` to a comma-separated list of trusted browser origins in production.
 
-The container image ships the built player. Outside Docker, build it with `scripts/build-web.sh`. It needs rustup's `wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.130, and uses `wasm-opt` and `brotli` when they are installed. A hub started from this checkout finds `crates/kopuzer-web/dist` on its own; elsewhere, point `WEB_PLAYER_DIR` at the output. Without a build, `/` explains how to make one.
+The container image ships the built player. Outside Docker, build it with `scripts/build-web.sh`. It needs rustup's `wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.130, and uses `wasm-opt` (binaryen 119 or newer) and `brotli` when they are installed. A hub started from this checkout finds `crates/kopuzer-web/dist` on its own; elsewhere, point `WEB_PLAYER_DIR` at the output. Without a build, `/` explains how to make one.
 
 ## Hosted Music HTTP API
 

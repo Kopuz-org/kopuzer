@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the GPUI web player into crates/kopuzer-web/dist (or $1), ready for WEB_PLAYER_DIR.
-# Needs rustup's wasm32-unknown-unknown target and wasm-bindgen-cli matching Cargo.lock; wasm-opt is optional.
+# Needs rustup's wasm32-unknown-unknown target and wasm-bindgen-cli matching Cargo.lock; wasm-opt 119+ is optional.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,7 +19,9 @@ rm -rf "$out"
 mkdir -p "$out/player"
 wasm-bindgen --target web --no-typescript --out-dir "$out/player" "$wasm"
 
-if command -v wasm-opt >/dev/null 2>&1 && [ "$profile" = "release" ]; then
+# binaryen before 119 corrupts the reference-types table wasm-bindgen emits; skip it rather than ship a broken bundle.
+opt_version="$(wasm-opt --version 2>/dev/null | sed -n 's/^wasm-opt version \([0-9]*\).*/\1/p')"
+if [ "${opt_version:-0}" -ge 119 ] && [ "$profile" = "release" ]; then
   wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
     --enable-mutable-globals --enable-reference-types \
     -o "$out/player/kopuzer_web_bg.wasm" "$out/player/kopuzer_web_bg.wasm"
