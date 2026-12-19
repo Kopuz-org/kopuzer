@@ -26,7 +26,7 @@ COPY docs ./docs
 RUN cargo build --release --bin kopuzer
 
 # The GPUI web player, compiled to wasm; it has its own Cargo workspace and lockfile.
-FROM rust:1-slim-bookworm AS web
+FROM rust:1.95-slim-bookworm AS web
 ARG BINARYEN_VERSION=124
 # Debian's binaryen (108) breaks wasm-bindgen's reference-types table, so take a release build.
 RUN apt-get update && apt-get install -y --no-install-recommends \
