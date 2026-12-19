@@ -17,7 +17,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural spec
   - 3 failed login attempts per IP trigger a **1-hour cooldown** (`RESOURCE_EXHAUSTED` with `retry-after` metadata).
   - Counter resets immediately upon a successful login.
 - **QR / Short-Code Device Pairing (`PairingService`):** Short-lived pairing sessions with QR payloads or 8-character codes (`PAIRING_TTL_SECS`, default 120s), encrypted key handoff where the hub only stores ciphertext, owner-scoped polling, and single-use result fetching.
-- **E2EE Op-Log Sync (`SyncService`):** Append-only encrypted deltas deduplicated by `(device_id, client_seq)`, live `WatchOps` stream via Redis Pub/Sub, and encrypted snapshots for compaction or queue handoff.
+- **E2EE Op-Log Sync (`SyncService`):** Append-only encrypted deltas deduplicated by `(device_id, client_seq)`, live `WatchOps` stream via Redis Pub/Sub, encrypted snapshots for compaction or queue handoff, snapshot-scoped op pruning (`PruneOps`), and retention stats (`GetSyncStats`).
 - **Encrypted Full Backups (`BackupService`):** E2EE full library database and settings backups restored on a new install, with a configurable size cap (`BACKUP_MAX_BYTES`) and per-device retention (`BACKUP_MAX_PER_DEVICE`) and a per-user cap (`BACKUP_MAX_PER_USER`).
 - **Anywhere Remote Control (`RemoteControlService`):** Bidirectional device tunnels + Redis Pub/Sub relay so devices can control each other across any network with E2EE payloads.
 - **Listen-Together Jam Rooms (`JamService`):** Short invite codes, server-authoritative clock sync (`JamClockPing`/`JamClockPong`), portable cross-backend track descriptors, collaborative or host-controlled playback policies, and optional public room discovery for authenticated users.

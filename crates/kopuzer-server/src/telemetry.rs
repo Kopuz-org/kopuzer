@@ -42,6 +42,8 @@ pub struct Metrics {
     pub pairing_sessions_completed_total: IntCounter,
     pub backups_uploaded_total: IntCounter,
     pub backups_deleted_total: IntCounter,
+    pub sync_ops_pruned_total: IntCounter,
+    pub sync_ops_pruned_bytes_total: IntCounter,
     pub active_device_tunnels: IntGauge,
     pub active_jam_members: IntGauge,
 }
@@ -81,6 +83,14 @@ impl Metrics {
         let backups_deleted_total = IntCounter::new(
             "kopuzer_backups_deleted_total",
             "Total encrypted full backups deleted",
+        )?;
+        let sync_ops_pruned_total = IntCounter::new(
+            "kopuzer_sync_ops_pruned_total",
+            "Total encrypted sync ops removed by snapshot pruning",
+        )?;
+        let sync_ops_pruned_bytes_total = IntCounter::new(
+            "kopuzer_sync_ops_pruned_bytes_total",
+            "Total ciphertext bytes removed by snapshot pruning",
         )?;
         let active_device_tunnels = IntGauge::new(
             "kopuzer_active_device_tunnels",
@@ -124,6 +134,8 @@ impl Metrics {
         registry.register(Box::new(pairing_sessions_completed_total.clone()))?;
         registry.register(Box::new(backups_uploaded_total.clone()))?;
         registry.register(Box::new(backups_deleted_total.clone()))?;
+        registry.register(Box::new(sync_ops_pruned_total.clone()))?;
+        registry.register(Box::new(sync_ops_pruned_bytes_total.clone()))?;
         registry.register(Box::new(active_device_tunnels.clone()))?;
         registry.register(Box::new(active_jam_members.clone()))?;
 
@@ -142,6 +154,8 @@ impl Metrics {
             pairing_sessions_completed_total,
             backups_uploaded_total,
             backups_deleted_total,
+            sync_ops_pruned_total,
+            sync_ops_pruned_bytes_total,
             active_device_tunnels,
             active_jam_members,
         })
