@@ -530,6 +530,63 @@
     return document.getElementById(id);
   }
 
+  // The same line icons the web player draws, so both pages read as one product.
+  const ICON_PATHS = {
+    overview: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.6"/>',
+    account: '<rect x="2" y="4" width="14" height="10.5" rx="1.8"/><path d="M6 19h6"/><path d="M9 14.5V19"/><rect x="17.5" y="8" width="4.5" height="12" rx="1.2"/>',
+    sync: '<path d="M20 11.5A8 8 0 0 0 6 6.6L4 8.5"/><path d="M4 4v4.5h4.5"/><path d="M4 12.5A8 8 0 0 0 18 17.4l2-1.9"/><path d="M20 20v-4.5h-4.5"/>',
+    backups: '<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/>',
+    library: '<rect x="3" y="4" width="18" height="7" rx="1.8"/><rect x="3" y="13" width="18" height="7" rx="1.8"/><path d="M7 7.5h.01"/><path d="M7 16.5h.01"/>',
+    locker: '<path d="M7 18.5h10a4.5 4.5 0 0 0 .6-9 6 6 0 0 0-11.5 1.6A3.8 3.8 0 0 0 7 18.5z"/>',
+    family: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.7-3.5 3.3-5.5 6.5-5.5s5.8 2 6.5 5.5"/><path d="M15.5 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M18 14.8c1.9.7 3.1 2.4 3.5 5.2"/>',
+    social: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.5 2.6 3.7 5.6 3.7 9s-1.2 6.4-3.7 9c-2.5-2.6-3.7-5.6-3.7-9S9.5 5.6 12 3z"/>',
+    scrobble: '<circle cx="12" cy="12" r="2"/><path d="M8 8a5.7 5.7 0 0 0 0 8"/><path d="M16 16a5.7 5.7 0 0 0 0-8"/><path d="M5 5a10 10 0 0 0 0 14"/><path d="M19 19a10 10 0 0 0 0-14"/>',
+    stats: '<path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M22 20H2"/>',
+    metadata: '<path d="M9 18V5.5l11-2V16"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>',
+    note: '<path d="M9 18V5.5l11-2V16"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>',
+    headphones: '<path d="M3.5 17v-4a8.5 8.5 0 0 1 17 0v4"/><rect x="3.5" y="14" width="4.5" height="6.5" rx="1.5"/><rect x="16" y="14" width="4.5" height="6.5" rx="1.5"/>',
+    logout: '<path d="M14.5 4H18a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3.5"/><path d="M9.5 8l-4 4 4 4"/><path d="M5.5 12H15"/>',
+  };
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const iconParser = new DOMParser();
+
+  function icon(name) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const markup = `<svg xmlns="${SVG_NS}">${ICON_PATHS[name] || ICON_PATHS.note}</svg>`;
+    const parsed = iconParser.parseFromString(markup, "image/svg+xml").documentElement;
+    for (const child of Array.from(parsed.childNodes)) svg.append(document.importNode(child, true));
+    return svg;
+  }
+
+  function hydrateIcons(root) {
+    for (const slot of root.querySelectorAll("[data-icon]")) {
+      slot.replaceChildren(icon(slot.dataset.icon));
+    }
+  }
+
+  function initials(text) {
+    const words = String(text || "").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+    return ((words[0] || "?")[0] + (words[1] ? words[1][0] : "")).toUpperCase();
+  }
+
+  // Matches the player's avatar colors: a stable hue from the user id.
+  function avatarColor(seed) {
+    let hash = 0x811c9dc5;
+    for (const byte of new TextEncoder().encode(String(seed || ""))) {
+      hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
+    }
+    const hue = ((hash % 360) + 21.6) % 360;
+    return `hsl(${hue.toFixed(0)}, 55%, 42%)`;
+  }
+
   function toast(text, kind) {
     const node = h("div", { class: `toast ${kind || ""}` }, text);
     $("toasts").append(node);
@@ -760,6 +817,10 @@
     const name = state.user ? state.user.display_name || state.user.email : "";
     $("session-name").textContent = name;
     $("session-name").title = state.user ? state.user.email : "";
+    $("session-host").textContent = window.location.host;
+    const avatar = $("session-avatar");
+    avatar.textContent = initials(name);
+    avatar.style.background = avatarColor(state.user ? state.user.user_id : name);
     renderNav();
     probeAll();
     const fromHash = window.location.hash.replace(/^#/, "");
@@ -932,24 +993,40 @@
     }
   }
 
+  const NAV_GROUPS = [
+    { label: null, ids: ["overview"] },
+    { label: "Account", ids: ["account", "sync", "backups"] },
+    { label: "Music", ids: ["library", "locker", "metadata"] },
+    { label: "People", ids: ["family", "social"] },
+    { label: "Listening", ids: ["scrobble", "stats"] },
+  ];
+
   function renderNav() {
     const nav = $("nav");
-    nav.replaceChildren(
-      ...SECTIONS.map((section) => {
-        const status = state.features[section.id];
-        const dot = section.probe ? h("span", { class: `dot ${status === "on" ? "on" : status === "off" ? "off" : ""}`, title: statusLabel(status) }) : null;
-        return h(
-          "li",
-          null,
-          h(
-            "button",
-            { type: "button", "aria-current": state.section === section.id ? "page" : null, onclick: () => showSection(section.id) },
-            section.label,
-            dot,
-          ),
-        );
-      }),
-    );
+    const item = (section) => {
+      const status = state.features[section.id];
+      const dot = section.probe ? h("span", { class: `dot ${status === "on" ? "on" : status === "off" ? "off" : ""}`, title: statusLabel(status) }) : null;
+      return h(
+        "li",
+        null,
+        h(
+          "button",
+          { type: "button", "aria-current": state.section === section.id ? "page" : null, onclick: () => showSection(section.id) },
+          icon(section.id),
+          h("span", { class: "nav-label" }, section.label),
+          dot,
+        ),
+      );
+    };
+    const rows = [];
+    for (const group of NAV_GROUPS) {
+      if (group.label) rows.push(h("li", { class: "nav-group", "aria-hidden": "true" }, group.label));
+      for (const id of group.ids) {
+        const section = SECTIONS.find((s) => s.id === id);
+        if (section) rows.push(item(section));
+      }
+    }
+    nav.replaceChildren(...rows);
   }
 
   function statusLabel(status) {
@@ -2352,6 +2429,7 @@
   // ---------------------------------------------------------------------------
 
   function init() {
+    hydrateIcons(document);
     $("auth-form").addEventListener("submit", handleLogin);
     $("logout").addEventListener("click", handleLogout);
     window.addEventListener("hashchange", () => {
