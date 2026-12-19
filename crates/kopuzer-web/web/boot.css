@@ -1,0 +1,11 @@
+html, body { margin: 0; height: 100%; background: #000; color: #ededed; overflow: hidden; }
+body { font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+#boot { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; transition: opacity .25s ease; }
+#boot.done { opacity: 0; pointer-events: none; }
+#boot p { margin: 0; color: rgba(255,255,255,.55); }
+#boot.error p { color: #f87171; max-width: 420px; text-align: center; }
+.mark { width: 48px; height: 48px; border-radius: 14px; background: #d9842f; }
+.bar { width: 160px; height: 3px; border-radius: 2px; background: rgba(255,255,255,.1); overflow: hidden; }
+#boot-progress { height: 100%; width: 0; background: #d9842f; transition: width .15s linear; }
+#boot.error .bar { display: none; }
+.fallback { padding: 2rem; text-align: center; }

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#000000">
+  <title>Kopuzer</title>
+  <link rel="preload" href="/player/kopuzer_web_bg.wasm" as="fetch" type="application/wasm" crossorigin>
+  <link rel="stylesheet" href="/player/boot.css">
+  <script type="module" src="/player/boot.js"></script>
+</head>
+<body>
+  <div id="boot" role="status" aria-live="polite">
+    <div class="mark" aria-hidden="true"></div>
+    <p id="boot-text">Loading the player</p>
+    <div class="bar"><div id="boot-progress"></div></div>
+  </div>
+  <noscript><p class="fallback">The Kopuzer web player needs JavaScript and WebAssembly.</p></noscript>
+</body>
+</html>
