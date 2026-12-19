@@ -12,3 +12,4 @@ pub mod scrobble;
 pub mod self_host;
 pub mod stats;
 pub mod telemetry;
+pub mod web_player;

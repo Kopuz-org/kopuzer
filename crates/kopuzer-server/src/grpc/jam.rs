@@ -925,6 +925,7 @@ mod tests {
             },
             web_player_enabled: true,
             web_player_allowed_origins: vec!["*".into()],
+            web_player_dir: std::path::PathBuf::new(),
             metadata: MetadataConfig {
                 enabled: false,
                 lrclib_base_url: "https://lrclib.net".into(),
