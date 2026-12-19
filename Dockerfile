@@ -37,7 +37,7 @@ WORKDIR /app
 COPY crates/kopuzer-proto/proto ./crates/kopuzer-proto/proto
 COPY crates/kopuzer-web ./crates/kopuzer-web
 COPY scripts/build-web.sh ./scripts/build-web.sh
-RUN ./scripts/build-web.sh /app/web-dist
+RUN ./scripts/build-web.sh /app/web-dist && chmod -R a+rX /app/web-dist
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
