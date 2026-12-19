@@ -17,8 +17,24 @@ use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 
 use crate::web::net::{Endpoints, Hub};
 
+/// `?renderer=webgl` skips WebGPU, for browsers whose WebGPU draws nothing.
+fn application() -> gpui::Application {
+    let search = web_sys::window()
+        .and_then(|w| w.location().search().ok())
+        .unwrap_or_default();
+    let renderer = web_sys::UrlSearchParams::new_with_str(&search)
+        .ok()
+        .and_then(|params| params.get("renderer"));
+    match renderer.as_deref() {
+        Some("webgl") => gpui::Application::with_platform(std::rc::Rc::new(
+            gpui_web::WebPlatform::new_with_backend(false, gpui_web::WebBackendPreference::WebGl),
+        )),
+        _ => gpui_platform::single_threaded_web(),
+    }
+}
+
 pub fn run() {
-    gpui_platform::single_threaded_web()
+    application()
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
             if let Err(error) = assets::load_fonts(cx) {

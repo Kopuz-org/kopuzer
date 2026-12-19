@@ -2411,6 +2411,7 @@ dependencies = [
  "futures",
  "gpui-pre",
  "gpui-pre-platform",
+ "gpui-pre-web",
  "js-sys",
  "prost",
  "prost-build",
