@@ -229,6 +229,7 @@ pub(crate) mod test_support {
             self_host: SelfHostConfig::default(),
             web_player_enabled: true,
             web_player_allowed_origins: vec!["*".into()],
+            web_player_dir: std::path::PathBuf::new(),
             scrobble: ScrobbleConfig::default(),
         });
         let library = Arc::new(

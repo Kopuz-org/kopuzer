@@ -3,6 +3,8 @@ members = [
     "crates/kopuzer-proto",
     "crates/kopuzer-server",
 ]
+# The web player builds for wasm32 with GPUI in a workspace of its own.
+exclude = ["crates/kopuzer-web"]
 resolver = "2"
 
 [workspace.package]

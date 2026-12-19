@@ -47,6 +47,35 @@ jobs:
       - name: Unit tests
         run: cargo test --workspace
 
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/kopuzer-web
+    env:
+      RUSTFLAGS: --cfg getrandom_backend="wasm_js"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/kopuzer-web
+      - name: Format check
+        run: cargo fmt -- --check
+      - name: Clippy (wasm)
+        run: cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+      - name: Unit tests
+        run: cargo test --locked
+        env:
+          RUSTFLAGS: ""
+      - name: Build bundle
+        run: |
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          ../../scripts/build-web.sh
+
   helm:
     runs-on: ubuntu-latest
     steps:

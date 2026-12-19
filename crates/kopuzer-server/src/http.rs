@@ -3,10 +3,11 @@
 //! OAuth browser callback handoff pages (`/oauth/{provider}/callback`),
 //! public playlist share handoff pages (`/s/playlists/{token}`), public
 //! listening stats recap share pages (`/recap/{token}`), the versioned hosted
-//! music API (`/api/v1/hosted/...`), and the static web player (`/`, `/app.js`,
-//! `/styles.css`) and management console (`/admin`, `/admin.js`, `/admin.css`).
+//! music API (`/api/v1/hosted/...`), the GPUI web player (`/`, `/player/*`) and the
+//! management console (`/admin`, `/admin.js`, `/admin.css`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -16,10 +17,8 @@ use axum::{Form, Router};
 
 use crate::grpc::AppState;
 use crate::stats::{RecapSnapshot, render_recap_html, render_recap_svg};
+use crate::web_player::Bundle;
 
-const INDEX_HTML: &str = include_str!("../web/index.html");
-const APP_JS: &str = include_str!("../web/app.js");
-const STYLES_CSS: &str = include_str!("../web/styles.css");
 const ADMIN_HTML: &str = include_str!("../web/admin.html");
 const ADMIN_JS: &str = include_str!("../web/admin.js");
 const ADMIN_CSS: &str = include_str!("../web/admin.css");
@@ -27,6 +26,16 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; st
 
 pub fn router(state: AppState) -> Router {
     let web_enabled = state.config.web_player_enabled;
+    let bundle = if web_enabled {
+        let dir = &state.config.web_player_dir;
+        let bundle = Bundle::load(dir);
+        if bundle.is_none() {
+            tracing::warn!(dir = %dir.display(), "web player is not built; `/` explains how to build it");
+        }
+        bundle
+    } else {
+        None
+    };
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -37,15 +46,33 @@ pub fn router(state: AppState) -> Router {
         .route("/s/playlists/{token}", get(playlist_share_page))
         .merge(crate::hosted::router())
         .with_state(state);
-    app.merge(web_assets_router(web_enabled))
+    app.merge(web_assets_router(web_enabled, bundle))
 }
 
-fn web_assets_router(enabled: bool) -> Router {
+fn web_assets_router(enabled: bool, bundle: Option<Arc<Bundle>>) -> Router {
     if enabled {
+        let index_bundle = bundle.clone();
         Router::new()
-            .route("/", get(serve_index))
-            .route("/app.js", get(serve_app_js))
-            .route("/styles.css", get(serve_styles_css))
+            .route(
+                "/",
+                get(move |headers: HeaderMap| async move {
+                    match index_bundle {
+                        Some(bundle) => bundle.serve("index.html", &headers),
+                        None => crate::web_player::not_built(),
+                    }
+                }),
+            )
+            .route(
+                "/player/{file}",
+                get(
+                    move |Path(file): Path<String>, headers: HeaderMap| async move {
+                        match bundle {
+                            Some(bundle) => bundle.serve(&format!("player/{file}"), &headers),
+                            None => web_not_found().await,
+                        }
+                    },
+                ),
+            )
             .route("/favicon.ico", get(favicon))
             .route("/admin", get(serve_admin))
             .route("/admin/", get(serve_admin))
@@ -54,8 +81,7 @@ fn web_assets_router(enabled: bool) -> Router {
     } else {
         Router::new()
             .route("/", get(web_not_found))
-            .route("/app.js", get(web_not_found))
-            .route("/styles.css", get(web_not_found))
+            .route("/player/{file}", get(web_not_found))
             .route("/favicon.ico", get(web_not_found))
             .route("/admin", get(web_not_found))
             .route("/admin/", get(web_not_found))
@@ -77,18 +103,6 @@ fn static_asset(body: &'static str, content_type: &'static str) -> Response {
         HeaderValue::from_static(CONTENT_SECURITY_POLICY),
     );
     (headers, body).into_response()
-}
-
-async fn serve_index() -> Response {
-    static_asset(INDEX_HTML, "text/html; charset=utf-8")
-}
-
-async fn serve_app_js() -> Response {
-    static_asset(APP_JS, "text/javascript; charset=utf-8")
-}
-
-async fn serve_styles_css() -> Response {
-    static_asset(STYLES_CSS, "text/css; charset=utf-8")
 }
 
 async fn serve_admin() -> Response {
@@ -613,72 +627,44 @@ mod tests {
     }
 
     async fn get(uri: &str) -> Response {
-        web_assets_router(true)
+        web_assets_router(true, None)
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap()
     }
 
     #[tokio::test]
-    async fn serves_web_player_assets_with_csp() {
+    async fn explains_an_unbuilt_web_player() {
         let index = get("/").await;
         assert_eq!(index.status(), StatusCode::OK);
         assert_eq!(
             index.headers().get(header::CONTENT_TYPE).unwrap(),
             "text/html; charset=utf-8"
         );
-        assert!(
-            index
-                .headers()
-                .get(header::CONTENT_SECURITY_POLICY)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .contains("script-src 'self'")
-        );
+        let body = axum::body::to_bytes(index.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("build-web.sh"));
+
         assert_eq!(
-            index.headers().get(header::CACHE_CONTROL).unwrap(),
-            "no-cache"
+            get("/player/kopuzer_web_bg.wasm").await.status(),
+            StatusCode::NOT_FOUND
         );
-
-        let js = get("/app.js").await;
-        assert_eq!(js.status(), StatusCode::OK);
-        assert!(
-            js.headers()
-                .get(header::CONTENT_TYPE)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("text/javascript")
-        );
-
-        let css = get("/styles.css").await;
-        assert_eq!(css.status(), StatusCode::OK);
-        assert!(
-            css.headers()
-                .get(header::CONTENT_TYPE)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("text/css")
-        );
-
-        let favicon = get("/favicon.ico").await;
-        assert_eq!(favicon.status(), StatusCode::NO_CONTENT);
+        assert_eq!(get("/favicon.ico").await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(get("/app.js").await.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn web_routes_are_404_when_disabled() {
         for uri in [
             "/",
-            "/app.js",
-            "/styles.css",
+            "/player/boot.js",
             "/favicon.ico",
             "/admin",
             "/admin.js",
             "/admin.css",
         ] {
-            let response = web_assets_router(false)
+            let response = web_assets_router(false, None)
                 .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
                 .await
                 .unwrap();

@@ -28,6 +28,8 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     pub web_player_enabled: bool,
     pub web_player_allowed_origins: Vec<String>,
+    /// The built web player (`scripts/build-web.sh`), served at `/`.
+    pub web_player_dir: std::path::PathBuf,
     pub metadata: MetadataConfig,
     pub self_host: SelfHostConfig,
     pub scrobble: ScrobbleConfig,
@@ -538,6 +540,7 @@ impl Config {
                 "WEB_PLAYER_ALLOWED_ORIGINS",
                 "*",
             )),
+            web_player_dir: web_player_dir_env(),
             metadata: MetadataConfig {
                 enabled: bool_env("METADATA_CACHE_ENABLED", true),
                 lrclib_base_url: base_url_env("LRCLIB_BASE_URL", "https://lrclib.net"),
@@ -575,6 +578,20 @@ impl Config {
             },
         })
     }
+}
+
+/// `WEB_PLAYER_DIR`, else this checkout's build output, else the path the container image uses.
+fn web_player_dir_env() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("WEB_PLAYER_DIR")
+        && !dir.trim().is_empty()
+    {
+        return dir.trim().into();
+    }
+    let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../kopuzer-web/dist");
+    if checkout.join("index.html").is_file() {
+        return checkout;
+    }
+    "/usr/local/share/kopuzer/web".into()
 }
 
 fn parse_allowed_origins(raw: &str) -> Vec<String> {

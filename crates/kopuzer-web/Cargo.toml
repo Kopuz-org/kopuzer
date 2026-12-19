@@ -1,0 +1,74 @@
+[package]
+name = "kopuzer-web"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "EUPL-1.2"
+repository = "https://github.com/Kopuz-org/kopuzer"
+description = "The Kopuzer web player: a GPUI app compiled to WebAssembly"
+publish = false
+
+# Its own workspace: it builds for wasm32 with GPUI, which the server never needs.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("qnx"))'] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+prost = "0.13"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", default-features = false }
+gpui_web = { package = "gpui-pre-web", version = "=0.3.12", default-features = false }
+anyhow = "1"
+futures = "0.3"
+js-sys = "0.3"
+unicode-segmentation = "1.10"
+base64 = "0.22"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+  "AbortController",
+  "AbortSignal",
+  "Blob",
+  "BlobPropertyBag",
+  "Clipboard",
+  "console",
+  "Crypto",
+  "Document",
+  "Headers",
+  "HtmlAudioElement",
+  "HtmlMediaElement",
+  "Location",
+  "MediaError",
+  "Navigator",
+  "ReadableStream",
+  "ReadableStreamDefaultReader",
+  "Request",
+  "RequestCache",
+  "RequestInit",
+  "Response",
+  "Storage",
+  "TimeRanges",
+  "Url",
+  "UrlSearchParams",
+  "Window",
+] }
+
+[build-dependencies]
+prost-build = "0.13"
+protox = "0.7"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

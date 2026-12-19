@@ -5,3 +5,5 @@ target/
 charts/
 deploy/
 .github/
+crates/kopuzer-web/target/
+crates/kopuzer-web/dist/

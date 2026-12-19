@@ -149,6 +149,7 @@ async fn setup(quota_bytes: u64, max_track_bytes: u64) -> Option<TestEnv> {
         self_host: SelfHostConfig::default(),
         web_player_enabled: true,
         web_player_allowed_origins: vec!["*".into()],
+        web_player_dir: std::path::PathBuf::new(),
         scrobble: ScrobbleConfig::default(),
     };
     let oauth = OAuthVerifier::new(OAuthConfig::default()).expect("oauth");
