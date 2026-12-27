@@ -5,7 +5,9 @@
     access: "kopuzer_web_access_token",
     refresh: "kopuzer_web_refresh_token",
     device: "kopuzer_web_device_id",
+    oidc: "kopuzer_web_oidc_pending",
   };
+  const OAUTH_PROVIDER_OIDC = 4;
 
   const dom = {};
   const state = {
@@ -1559,6 +1561,106 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // OIDC sign-in: authorization code + PKCE, returning to this page.
+  // ---------------------------------------------------------------------------
+
+  function base64Url(bytes) {
+    return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function oidcRedirectUri() {
+    return `${window.location.origin}/`;
+  }
+
+  async function showOidcButton() {
+    try {
+      const response = await fetch("/oauth/oidc");
+      if (!response.ok) return;
+      const info = await response.json();
+      dom.oidcButton.textContent = `Sign in with ${info.name}`;
+      dom.oidcLogin.hidden = false;
+    } catch (_) {
+      // Password sign-in stays available.
+    }
+  }
+
+  async function handleOidcStart() {
+    hideAuthError();
+    try {
+      const verifier = base64Url(crypto.getRandomValues(new Uint8Array(32)));
+      const digest = await crypto.subtle.digest("SHA-256", utf8Encode(verifier));
+      const w = new ProtoWriter();
+      w.enum(1, OAUTH_PROVIDER_OIDC);
+      w.string(2, oidcRedirectUri());
+      w.string(3, base64Url(new Uint8Array(digest)));
+      const messages = await grpcCall("/kopuzer.v1.AuthService/BeginOauth", w.finish(), { token: null });
+      let url = "";
+      let oauthState = "";
+      decodeFields(messages[0] || new Uint8Array(0), (field, wireType, r) => {
+        if (wireType !== 2) return false;
+        if (field === 1) url = r.readString();
+        else if (field === 2) oauthState = r.readString();
+        else return false;
+        return true;
+      });
+      const deviceName = dom.authDeviceName.value.trim() || "Web Player";
+      sessionStorage.setItem(STORAGE.oidc, JSON.stringify({ state: oauthState, verifier, deviceName }));
+      window.location.assign(url);
+    } catch (error) {
+      showAuthError(formatError(error, "Could not start sign-in."));
+    }
+  }
+
+  /** Finishes a sign-in if the issuer just redirected back. Returns true if it did. */
+  async function completeOidcRedirect() {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("code");
+    const returned = params.get("state");
+    if (!returned || (!code && !params.get("error"))) return false;
+
+    let pending = null;
+    try {
+      pending = JSON.parse(sessionStorage.getItem(STORAGE.oidc));
+      sessionStorage.removeItem(STORAGE.oidc);
+    } catch (_) {
+      // Treated as no pending sign-in.
+    }
+    window.history.replaceState(null, "", window.location.pathname);
+    // A state this tab did not create is not ours to complete.
+    if (!pending || pending.state !== returned) return false;
+
+    showAuthView();
+    if (!code) {
+      showAuthError("Sign-in was cancelled or refused.");
+      return true;
+    }
+    setAuthBusy(true);
+    try {
+      const w = new ProtoWriter();
+      w.enum(1, OAUTH_PROVIDER_OIDC);
+      w.string(2, code);
+      w.string(3, oidcRedirectUri());
+      w.string(4, returned);
+      w.string(5, pending.verifier);
+      w.string(9, state.deviceId);
+      w.string(10, pending.deviceName);
+      w.string(11, "web");
+      const messages = await grpcCall("/kopuzer.v1.AuthService/CompleteOauth", w.finish(), { token: null });
+      const auth = decodeAuthResponse(messages[0] || new Uint8Array(0));
+      if (!auth.accessToken) {
+        throw new GrpcError(2, "Authentication response did not include an access token");
+      }
+      applyAuthResponse(auth);
+      enterApp();
+    } catch (error) {
+      showAuthError(formatError(error, "Sign-in failed."));
+    } finally {
+      setAuthBusy(false);
+    }
+    return true;
+  }
+
   async function handleLogout() {
     const refreshToken = state.refreshToken;
     stopPlayback();
@@ -2634,6 +2736,8 @@
       authDeviceName: "auth-device-name",
       authError: "auth-error",
       authSubmit: "auth-submit",
+      oidcLogin: "oidc-login",
+      oidcButton: "oidc-button",
       appView: "app-view",
       tabButtonLibrary: "tab-button-library",
       tabButtonDevices: "tab-button-devices",
@@ -2717,6 +2821,7 @@
       if (state.playback.objectUrl) setStatus(dom.playerProgress, "Finished.");
     });
 
+    dom.oidcButton.addEventListener("click", handleOidcStart);
     dom.devicesRefresh.addEventListener("click", loadDevices);
     dom.commandForm.addEventListener("submit", handleSendCommand);
 
@@ -2747,6 +2852,8 @@
     refreshJamTrackSelect();
     loadSession();
     renderSession();
+    showOidcButton();
+    if (await completeOidcRedirect()) return;
     if (state.accessToken || state.refreshToken) {
       await restoreSession();
     } else {

@@ -9,7 +9,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural spec
 - **Protobuf + gRPC (`kopuzer-proto`):** Typed `tonic` + `prost` services compiled with pure-Rust `protox` (no system `protoc` needed), with gRPC reflection and standard gRPC health checks.
 - **Authentication:**
   - Email + password hashed with **Argon2id** (OWASP parameters, non-blocking worker pool).
-  - OAuth logins for **Google**, **Apple**, and **Facebook** (supporting both OAuth2 authorization code / PKCE and native mobile SDK `id_token` / `access_token`).
+  - OAuth logins for **Google**, **Apple**, **Facebook**, and any one **OpenID Connect** issuer such as Authentik (supporting both OAuth2 authorization code / PKCE and native mobile SDK `id_token` / `access_token`).
   - **Cross-service email matching:** Automatically links Google, Apple, Facebook, and password logins into the same user account when both sides carry verified emails.
   - **Optional Passkeys (WebAuthn / FIDO2):** Passwordless registration and sign-in backed by `webauthn-rs` and Redis challenges.
   - Short-lived JWT access tokens + single-use rotating refresh tokens stored hashed in PostgreSQL.

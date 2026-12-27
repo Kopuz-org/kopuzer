@@ -31,6 +31,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
+        .route("/oauth/oidc", get(oidc_info))
         .route("/oauth/{provider}/callback", get(oauth_callback_get))
         .route("/oauth/{provider}/callback", post(oauth_callback_post))
         .route("/recap/{file}", get(recap_public))
@@ -216,6 +217,14 @@ fn recap_response(content_type: &'static str, csp: &'static str, body: String) -
 
 fn recap_not_found() -> Response {
     (StatusCode::NOT_FOUND, "recap not found").into_response()
+}
+
+/// Tells the web player whether to offer OIDC sign-in, and under what name.
+async fn oidc_info(State(state): State<AppState>) -> Response {
+    match state.oauth.oidc_display_name() {
+        Some(name) => axum::Json(serde_json::json!({ "name": name })).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// Deep-links OAuth callback parameters (`code`, `state`, `error`) back into
