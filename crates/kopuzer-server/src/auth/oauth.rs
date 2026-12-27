@@ -1,4 +1,5 @@
-//! OAuth / OIDC verification for Google, Apple, and Facebook.
+//! OAuth / OIDC verification for Google, Apple, Facebook, and one self-hosted
+//! OpenID Connect issuer.
 //!
 //! Supports both authorization-code exchange (desktop/web loopback) and direct
 //! native SDK tokens (`id_token` for Google/Apple, `access_token` for Facebook).
@@ -19,7 +20,9 @@ use kopuzer_proto::v1::OauthProvider;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::config::{AppleOAuthConfig, FacebookOAuthConfig, GoogleOAuthConfig, OAuthConfig};
+use crate::config::{
+    AppleOAuthConfig, FacebookOAuthConfig, GoogleOAuthConfig, OAuthConfig, OidcOAuthConfig,
+};
 use crate::db::OAuthUserInfo;
 
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -42,6 +45,26 @@ pub struct OAuthVerifier {
     http: reqwest::Client,
     config: OAuthConfig,
     jwks_cache: Arc<RwLock<HashMap<String, (Instant, JwkSet)>>>,
+    discovery_cache: Arc<RwLock<Option<(Instant, OidcDiscovery)>>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OidcDiscovery {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    jwks_uri: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcIdClaims {
+    sub: String,
+    email: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_bool_or_string")]
+    email_verified: bool,
+    name: Option<String>,
+    preferred_username: Option<String>,
+    picture: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,17 +153,45 @@ impl OAuthVerifier {
             http,
             config,
             jwks_cache: Arc::new(RwLock::new(HashMap::new())),
+            discovery_cache: Arc::new(RwLock::new(None)),
         })
     }
 
-    pub fn build_authorize_url(
+    /// Button label of the configured OIDC issuer, if there is one.
+    pub fn oidc_display_name(&self) -> Option<&str> {
+        self.config.oidc.as_ref().map(|c| c.display_name.as_str())
+    }
+
+    /// Kopuz releases that predate OIDC only know the Google, Apple and
+    /// Facebook buttons. While real Google sign-in is not configured, their
+    /// Google button signs in against the OIDC issuer instead.
+    fn oidc_replaces_google(&self) -> bool {
+        self.config.google.is_none() && self.config.oidc.is_some()
+    }
+
+    fn resolve_provider(&self, requested: OauthProvider) -> OauthProvider {
+        match requested {
+            OauthProvider::Google if self.oidc_replaces_google() => OauthProvider::Oidc,
+            other => other,
+        }
+    }
+
+    /// Provider to report to clients for a stored identity.
+    pub fn client_provider(&self, stored: &str) -> OauthProvider {
+        match provider_from_str(stored) {
+            OauthProvider::Oidc if self.oidc_replaces_google() => OauthProvider::Google,
+            other => other,
+        }
+    }
+
+    pub async fn build_authorize_url(
         &self,
         provider: OauthProvider,
         redirect_uri: &str,
         state: &str,
         code_challenge: &str,
     ) -> Result<String> {
-        match provider {
+        match self.resolve_provider(provider) {
             OauthProvider::Google => {
                 let cfg = self
                     .config
@@ -195,6 +246,24 @@ impl OAuthVerifier {
                     .append_pair("state", state);
                 Ok(url.to_string())
             }
+            OauthProvider::Oidc => {
+                let cfg = self.oidc_config()?;
+                let discovery = self.discover(cfg).await?;
+                let mut url = url::Url::parse(&discovery.authorization_endpoint)?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    q.append_pair("client_id", &cfg.client_id)
+                        .append_pair("redirect_uri", redirect_uri)
+                        .append_pair("response_type", "code")
+                        .append_pair("scope", "openid email profile")
+                        .append_pair("state", state);
+                    if !code_challenge.is_empty() {
+                        q.append_pair("code_challenge", code_challenge)
+                            .append_pair("code_challenge_method", "S256");
+                    }
+                }
+                Ok(url.to_string())
+            }
             OauthProvider::Unspecified => bail!("unspecified OAuth provider"),
         }
     }
@@ -210,7 +279,7 @@ impl OAuthVerifier {
         access_token: &str,
         display_name_hint: &str,
     ) -> Result<OAuthUserInfo> {
-        match provider {
+        match self.resolve_provider(provider) {
             OauthProvider::Google => {
                 let cfg = self
                     .config
@@ -236,6 +305,11 @@ impl OAuthVerifier {
                     .as_ref()
                     .ok_or_else(|| anyhow!("Facebook OAuth is not configured"))?;
                 self.verify_facebook(cfg, code, redirect_uri, access_token)
+                    .await
+            }
+            OauthProvider::Oidc => {
+                let cfg = self.oidc_config()?;
+                self.verify_oidc(cfg, code, redirect_uri, code_verifier)
                     .await
             }
             OauthProvider::Unspecified => bail!("unspecified OAuth provider"),
@@ -461,6 +535,97 @@ impl OAuthVerifier {
         })
     }
 
+    fn oidc_config(&self) -> Result<&OidcOAuthConfig> {
+        self.config
+            .oidc
+            .as_ref()
+            .ok_or_else(|| anyhow!("OIDC is not configured"))
+    }
+
+    async fn discover(&self, cfg: &OidcOAuthConfig) -> Result<OidcDiscovery> {
+        if let Some((fetched_at, discovery)) = self.discovery_cache.read().await.as_ref()
+            && fetched_at.elapsed() < JWKS_CACHE_TTL
+        {
+            return Ok(discovery.clone());
+        }
+        let issuer = cfg.issuer_url.trim_end_matches('/');
+        let discovery: OidcDiscovery = self
+            .http
+            .get(format!("{issuer}/.well-known/openid-configuration"))
+            .send()
+            .await
+            .context("OIDC discovery request failed")?
+            .error_for_status()
+            .context("OIDC discovery rejected")?
+            .json()
+            .await
+            .context("invalid OIDC discovery document")?;
+        if discovery.issuer.trim_end_matches('/') != issuer {
+            bail!("OIDC discovery issuer does not match OAUTH_OIDC_ISSUER_URL");
+        }
+        *self.discovery_cache.write().await = Some((Instant::now(), discovery.clone()));
+        Ok(discovery)
+    }
+
+    /// Code flow only: a bare ID token from a client is not accepted.
+    async fn verify_oidc(
+        &self,
+        cfg: &OidcOAuthConfig,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+    ) -> Result<OAuthUserInfo> {
+        if code.is_empty() {
+            bail!("OIDC login requires an authorization code");
+        }
+        let discovery = self.discover(cfg).await?;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", cfg.client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+        ];
+        if !cfg.client_secret.is_empty() {
+            form.push(("client_secret", cfg.client_secret.as_str()));
+        }
+        if !code_verifier.is_empty() {
+            form.push(("code_verifier", code_verifier));
+        }
+        let resp: OidcTokenResponse = self
+            .http
+            .post(&discovery.token_endpoint)
+            .form(&form)
+            .send()
+            .await
+            .context("OIDC token exchange request failed")?
+            .error_for_status()
+            .context("OIDC token exchange rejected")?
+            .json()
+            .await
+            .context("invalid OIDC token response")?;
+        let id_token = resp
+            .id_token
+            .ok_or_else(|| anyhow!("OIDC token response missing id_token"))?;
+
+        let claims: OidcIdClaims = self
+            .verify_oidc_jwt(
+                &id_token,
+                &discovery.jwks_uri,
+                &[discovery.issuer.as_str()],
+                std::slice::from_ref(&cfg.client_id),
+            )
+            .await?;
+
+        Ok(OAuthUserInfo {
+            provider: "oidc",
+            subject: claims.sub,
+            email: claims.email,
+            email_verified: claims.email_verified,
+            display_name: claims.name.or(claims.preferred_username),
+            avatar_url: claims.picture,
+        })
+    }
+
     async fn verify_oidc_jwt<T: serde::de::DeserializeOwned>(
         &self,
         token: &str,
@@ -546,6 +711,7 @@ pub fn provider_from_str(raw: &str) -> OauthProvider {
         "google" => OauthProvider::Google,
         "apple" => OauthProvider::Apple,
         "facebook" => OauthProvider::Facebook,
+        "oidc" => OauthProvider::Oidc,
         _ => OauthProvider::Unspecified,
     }
 }
@@ -565,5 +731,73 @@ mod tests {
             serde_json::from_str(r#"{"sub":"apple-2","email":"a@b.com","email_verified":true}"#)
                 .expect("from bool");
         assert!(from_bool.email_verified);
+    }
+
+    async fn mock_issuer() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let issuer = format!("http://{}", listener.local_addr().expect("addr"));
+        let document = serde_json::json!({
+            "issuer": format!("{issuer}/"),
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+        });
+        let app = axum::Router::new().route(
+            "/.well-known/openid-configuration",
+            axum::routing::get(move || async move { axum::Json(document) }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        issuer
+    }
+
+    fn verifier(google: bool, issuer: String) -> OAuthVerifier {
+        OAuthVerifier::new(OAuthConfig {
+            google: google.then(|| GoogleOAuthConfig {
+                client_id: "google-client".into(),
+                client_secret: String::new(),
+                extra_client_ids: Vec::new(),
+            }),
+            oidc: Some(OidcOAuthConfig {
+                issuer_url: issuer,
+                client_id: "oidc-client".into(),
+                client_secret: String::new(),
+                display_name: "SSO".into(),
+            }),
+            ..OAuthConfig::default()
+        })
+        .expect("verifier")
+    }
+
+    #[tokio::test]
+    async fn google_requests_use_oidc_only_without_real_google() {
+        let issuer = mock_issuer().await;
+
+        let oidc_only = verifier(false, issuer.clone());
+        let url = oidc_only
+            .build_authorize_url(
+                OauthProvider::Google,
+                "http://127.0.0.1:1/callback",
+                "s",
+                "c",
+            )
+            .await
+            .expect("authorize url");
+        assert!(url.starts_with(&format!("{issuer}/authorize?client_id=oidc-client&")));
+        assert_eq!(oidc_only.client_provider("oidc"), OauthProvider::Google);
+
+        let both = verifier(true, issuer);
+        let url = both
+            .build_authorize_url(
+                OauthProvider::Google,
+                "http://127.0.0.1:1/callback",
+                "s",
+                "c",
+            )
+            .await
+            .expect("authorize url");
+        assert!(url.starts_with(GOOGLE_AUTH_URL));
+        assert_eq!(both.client_provider("oidc"), OauthProvider::Oidc);
     }
 }

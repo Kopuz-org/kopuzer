@@ -94,6 +94,18 @@ pub struct OAuthConfig {
     pub google: Option<GoogleOAuthConfig>,
     pub apple: Option<AppleOAuthConfig>,
     pub facebook: Option<FacebookOAuthConfig>,
+    pub oidc: Option<OidcOAuthConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OidcOAuthConfig {
+    /// Issuer URL; `/.well-known/openid-configuration` is read from below it.
+    pub issuer_url: String,
+    pub client_id: String,
+    /// Empty for public clients, which rely on PKCE alone.
+    pub client_secret: String,
+    /// Label for the sign-in button.
+    pub display_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -480,6 +492,22 @@ impl Config {
             app_secret: env_or("OAUTH_FACEBOOK_APP_SECRET", ""),
         });
 
+        let oidc = match (
+            opt_env("OAUTH_OIDC_ISSUER_URL"),
+            opt_env("OAUTH_OIDC_CLIENT_ID"),
+        ) {
+            (Some(issuer_url), Some(client_id)) => Some(OidcOAuthConfig {
+                issuer_url,
+                client_id,
+                client_secret: env_or("OAUTH_OIDC_CLIENT_SECRET", ""),
+                display_name: opt_env("OAUTH_OIDC_DISPLAY_NAME").unwrap_or_else(|| "SSO".into()),
+            }),
+            (None, None) => None,
+            _ => {
+                anyhow::bail!("OAUTH_OIDC_ISSUER_URL and OAUTH_OIDC_CLIENT_ID must be set together")
+            }
+        };
+
         let otel_enabled = bool_env("OTEL_ENABLED", false);
 
         Ok(Self {
@@ -502,6 +530,7 @@ impl Config {
                 google,
                 apple,
                 facebook,
+                oidc,
             },
             passkey: PasskeyConfig {
                 enabled: bool_env("PASSKEYS_ENABLED", true),

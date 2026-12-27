@@ -15,7 +15,7 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 use webauthn_rs::prelude::{CredentialID, Passkey};
 
-use crate::auth::oauth::provider_from_str;
+use crate::auth::oauth::OAuthVerifier;
 use crate::auth::{
     generate_refresh_token, hash_password, hash_refresh_token, mint_access_token, verify_password,
 };
@@ -86,7 +86,7 @@ impl AuthGrpc {
             access_expires_at_unix: access_exp.timestamp(),
             refresh_token,
             refresh_expires_at_unix: refresh_exp.timestamp(),
-            user: Some(user_to_proto(&user, &identities)),
+            user: Some(user_to_proto(&self.state.oauth, &user, &identities)),
             device: Some(device_to_proto(&device)),
             linked_existing_account,
         })
@@ -214,6 +214,7 @@ impl AuthService for AuthGrpc {
                 &state_token,
                 &req.code_challenge,
             )
+            .await
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
         self.state
@@ -601,7 +602,11 @@ impl AuthService for AuthGrpc {
             .list_identities(auth.user_id)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
-        Ok(Response::new(user_to_proto(&user, &identities)))
+        Ok(Response::new(user_to_proto(
+            &self.state.oauth,
+            &user,
+            &identities,
+        )))
     }
 
     async fn register_device(
@@ -669,7 +674,7 @@ impl AuthService for AuthGrpc {
     }
 }
 
-fn user_to_proto(user: &UserRow, identities: &[IdentityRow]) -> UserProfile {
+fn user_to_proto(oauth: &OAuthVerifier, user: &UserRow, identities: &[IdentityRow]) -> UserProfile {
     UserProfile {
         user_id: user.id.to_string(),
         email: user.email.clone().unwrap_or_default(),
@@ -680,7 +685,7 @@ fn user_to_proto(user: &UserRow, identities: &[IdentityRow]) -> UserProfile {
         linked_identities: identities
             .iter()
             .map(|id| LinkedIdentity {
-                provider: provider_from_str(&id.provider) as i32,
+                provider: oauth.client_provider(&id.provider) as i32,
                 email: id.email.clone().unwrap_or_default(),
                 email_verified: id.email_verified,
                 linked_at_unix: id.linked_at.timestamp(),

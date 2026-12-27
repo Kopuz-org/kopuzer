@@ -135,6 +135,10 @@ secrets:
     applePrivateKeyPem: ""
     facebookAppId: ""
     facebookAppSecret: ""
+    oidcIssuerUrl: ""
+    oidcClientId: ""
+    oidcClientSecret: ""
+    oidcDisplayName: SSO
   locker:
     s3AccessKey: ""
     s3SecretKey: ""

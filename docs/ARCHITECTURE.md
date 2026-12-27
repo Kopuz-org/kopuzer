@@ -127,13 +127,16 @@ The server hosts a dependency-free browser client from the HTTP listener (`/`, `
 
 ### 4.3 OAuth Providers & Cross-Service Email Matching
 
-Supported providers: **Google**, **Apple**, and **Facebook**. Each provider is independently optional and activated by its environment variables.
+Supported providers: **Google**, **Apple**, **Facebook**, and one self-hosted **OpenID Connect** issuer. Each provider is independently optional and activated by its environment variables.
 
 | Provider | Supported Flows | Cryptographic Verification |
 | -------- | --------------- | -------------------------- |
 | Google | Auth code (+ PKCE) or native `id_token` | Fetches and caches Google JWKS (`1h` TTL, refreshes on `kid` miss), validates signature, `iss`, `aud` (primary + `extra_client_ids`), `exp` |
 | Apple | Auth code (`response_mode=form_post`, dynamic ES256 client secret JWT signed with `APPLE_PRIVATE_KEY_PEM`) or native `id_token` | Fetches and caches Apple JWKS, validates signature, `iss`, `aud`, `exp`; handles string or boolean `email_verified` |
 | Facebook | Auth code or native `access_token` | Validates token app ownership via `/debug_token` (`is_valid && app_id == OAUTH_FACEBOOK_APP_ID`), fetches `/v21.0/me` and verifies user ID match |
+| OIDC | Auth code (+ PKCE) only | Endpoints from `{OAUTH_OIDC_ISSUER_URL}/.well-known/openid-configuration`; validates ID token signature against its JWKS, `iss`, `aud`, `exp`. The web player redirects back to `https://<host>/`; `GET /oauth/oidc` returns the button label |
+
+Clients that predate the `OIDC` enum value only offer Google, Apple and Facebook. When `OAUTH_OIDC_*` is set and `OAUTH_GOOGLE_CLIENT_ID` is not, the server handles their `GOOGLE` requests with the OIDC issuer and reports OIDC identities back as `GOOGLE`. Configuring real Google turns this off.
 
 #### Cross-Service Email Linking Invariant
 
