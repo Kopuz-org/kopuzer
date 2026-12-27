@@ -545,6 +545,7 @@ mod tests {
                 negative_ttl: Duration::from_secs(300),
             },
             web_player_enabled: true,
+            password_signup_enabled: true,
             web_player_allowed_origins: vec!["*".into()],
             scrobble: ScrobbleConfig::default(),
         });

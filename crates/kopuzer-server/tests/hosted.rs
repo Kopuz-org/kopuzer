@@ -148,6 +148,7 @@ async fn setup(quota_bytes: u64, max_track_bytes: u64) -> Option<TestEnv> {
         },
         self_host: SelfHostConfig::default(),
         web_player_enabled: true,
+        password_signup_enabled: true,
         web_player_allowed_origins: vec!["*".into()],
         scrobble: ScrobbleConfig::default(),
     };

@@ -83,6 +83,8 @@ config:
   jwtIssuer: kopuzer
   jwtAccessTtlSecs: 900
   jwtRefreshTtlSecs: 2592000
+  # false stops new password accounts; OAuth sign-in still creates them.
+  passwordSignupEnabled: true
   rateLimit:
     maxLoginAttempts: 3
     cooldownSecs: 3600

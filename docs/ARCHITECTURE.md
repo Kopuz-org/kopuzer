@@ -87,6 +87,7 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 
 The server hosts a dependency-free browser client from the HTTP listener (`/`, `/app.js`, `/styles.css`, `/favicon.ico`) and exposes the same API over gRPC-web on the gRPC listener via `tonic-web`. The Tonic server enables HTTP/1.1 alongside HTTP/2 so existing native clients, health checks, and reflection keep working unchanged.
 
+- `PASSWORD_SIGNUP_ENABLED` (default `true`): when `false`, `RegisterWithPassword` returns `PERMISSION_DENIED` and the web player hides account creation. Password login for existing accounts and OAuth sign-in, including first-time account creation, are unaffected.
 - `WEB_PLAYER_ENABLED` (default `true`) controls whether the static web routes respond. When disabled they return `404`; the gRPC-web layer remains active.
 - `WEB_PLAYER_ALLOWED_ORIGINS` is a comma-separated CORS allowlist (default `*`). Methods `GET`, `POST`, `OPTIONS` are allowed with the gRPC-web headers (`content-type`, `authorization`, `x-grpc-web`, `x-user-agent`, `grpc-timeout`) and exposed trailer headers (`grpc-status`, `grpc-message`, `grpc-status-details-bin`).
 - The web client authenticates with bearer access tokens kept in `sessionStorage`, refreshes expired tokens once through `RefreshToken`, and never uses cookies. TLS terminates at the ingress in production; browser apps served over HTTPS must call an HTTPS gRPC-web endpoint.

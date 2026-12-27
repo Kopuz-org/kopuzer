@@ -27,6 +27,8 @@ pub struct Config {
     pub backup: BackupConfig,
     pub telemetry: TelemetryConfig,
     pub web_player_enabled: bool,
+    /// Whether `RegisterWithPassword` accepts new accounts. OAuth is unaffected.
+    pub password_signup_enabled: bool,
     pub web_player_allowed_origins: Vec<String>,
     pub metadata: MetadataConfig,
     pub self_host: SelfHostConfig,
@@ -534,6 +536,7 @@ impl Config {
                 json_logs: bool_env("LOG_JSON", false),
             },
             web_player_enabled: bool_env("WEB_PLAYER_ENABLED", true),
+            password_signup_enabled: bool_env("PASSWORD_SIGNUP_ENABLED", true),
             web_player_allowed_origins: parse_allowed_origins(&env_or(
                 "WEB_PLAYER_ALLOWED_ORIGINS",
                 "*",

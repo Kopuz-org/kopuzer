@@ -924,6 +924,7 @@ mod tests {
                 json_logs: false,
             },
             web_player_enabled: true,
+            password_signup_enabled: true,
             web_player_allowed_origins: vec!["*".into()],
             metadata: MetadataConfig {
                 enabled: false,
