@@ -14,6 +14,7 @@ data:
   JWT_REFRESH_TTL_SECS: {{ .Values.config.jwtRefreshTtlSecs | quote }}
   RATE_LIMIT_MAX_LOGIN_ATTEMPTS: {{ .Values.config.rateLimit.maxLoginAttempts | quote }}
   RATE_LIMIT_COOLDOWN_SECS: {{ .Values.config.rateLimit.cooldownSecs | quote }}
+  PASSWORD_SIGNUP_ENABLED: {{ .Values.config.passwordSignupEnabled | quote }}
   PASSKEYS_ENABLED: {{ .Values.config.passkeys.enabled | quote }}
   WEBAUTHN_RP_ID: {{ .Values.config.passkeys.rpId | quote }}
   WEBAUTHN_RP_ORIGIN: {{ .Values.config.passkeys.rpOrigin | quote }}

@@ -100,6 +100,9 @@ impl AuthService for AuthGrpc {
         &self,
         request: Request<RegisterWithPasswordRequest>,
     ) -> Result<Response<AuthResponse>, Status> {
+        if !self.state.config.password_signup_enabled {
+            return Err(Status::permission_denied("password sign-up is disabled"));
+        }
         let ip = self.state.client_ip(&request);
         self.state.enforce_login_rate_limit(&ip).await?;
 

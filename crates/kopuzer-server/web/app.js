@@ -1559,6 +1559,17 @@
     }
   }
 
+  async function applySignupPolicy() {
+    try {
+      const response = await fetch("/auth/signup");
+      if (!response.ok || (await response.json()).password !== false) return;
+      setAuthMode("login");
+      dom.authTabRegister.parentElement.hidden = true;
+    } catch (_) {
+      // The server still refuses sign-up if it is disabled.
+    }
+  }
+
   async function handleLogout() {
     const refreshToken = state.refreshToken;
     stopPlayback();
@@ -2747,6 +2758,7 @@
     refreshJamTrackSelect();
     loadSession();
     renderSession();
+    applySignupPolicy();
     if (state.accessToken || state.refreshToken) {
       await restoreSession();
     } else {
