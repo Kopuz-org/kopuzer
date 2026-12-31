@@ -125,16 +125,10 @@ secrets:
   redisUrl: "redis://redis:6379"
   jwtSecret: ""
   oauth:
-    googleClientId: ""
-    googleClientSecret: ""
-    googleExtraClientIds: ""
-    appleClientId: ""
-    appleExtraClientIds: ""
-    appleTeamId: ""
-    appleKeyId: ""
-    applePrivateKeyPem: ""
-    facebookAppId: ""
-    facebookAppSecret: ""
+    oidcIssuerUrl: ""
+    oidcClientId: ""
+    oidcClientSecret: ""
+    oidcDisplayName: SSO
   locker:
     s3AccessKey: ""
     s3SecretKey: ""

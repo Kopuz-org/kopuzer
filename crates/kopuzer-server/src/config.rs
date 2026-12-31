@@ -91,34 +91,18 @@ pub struct RateLimitConfig {
 
 #[derive(Debug, Clone, Default)]
 pub struct OAuthConfig {
-    pub google: Option<GoogleOAuthConfig>,
-    pub apple: Option<AppleOAuthConfig>,
-    pub facebook: Option<FacebookOAuthConfig>,
+    pub oidc: Option<OidcOAuthConfig>,
 }
 
 #[derive(Debug, Clone)]
-pub struct GoogleOAuthConfig {
+pub struct OidcOAuthConfig {
+    /// Issuer URL; `/.well-known/openid-configuration` is read from below it.
+    pub issuer_url: String,
     pub client_id: String,
+    /// Empty for public clients, which rely on PKCE alone.
     pub client_secret: String,
-    /// Optional additional allowed client IDs (e.g. Android / iOS native IDs).
-    pub extra_client_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct AppleOAuthConfig {
-    /// Service ID (web) or Bundle ID (iOS/macOS).
-    pub client_id: String,
-    pub extra_client_ids: Vec<String>,
-    pub team_id: String,
-    pub key_id: String,
-    /// ES256 PKCS#8 PEM private key from Apple Developer portal.
-    pub private_key_pem: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct FacebookOAuthConfig {
-    pub app_id: String,
-    pub app_secret: String,
+    /// Label for the sign-in button.
+    pub display_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -461,24 +445,21 @@ impl Config {
             anyhow::bail!("JWT_SECRET must be at least 32 characters long");
         }
 
-        let google = opt_env("OAUTH_GOOGLE_CLIENT_ID").map(|client_id| GoogleOAuthConfig {
-            client_id,
-            client_secret: env_or("OAUTH_GOOGLE_CLIENT_SECRET", ""),
-            extra_client_ids: csv_env("OAUTH_GOOGLE_EXTRA_CLIENT_IDS"),
-        });
-
-        let apple = opt_env("OAUTH_APPLE_CLIENT_ID").map(|client_id| AppleOAuthConfig {
-            client_id,
-            extra_client_ids: csv_env("OAUTH_APPLE_EXTRA_CLIENT_IDS"),
-            team_id: env_or("OAUTH_APPLE_TEAM_ID", ""),
-            key_id: env_or("OAUTH_APPLE_KEY_ID", ""),
-            private_key_pem: env_or("OAUTH_APPLE_PRIVATE_KEY_PEM", "").replace("\\n", "\n"),
-        });
-
-        let facebook = opt_env("OAUTH_FACEBOOK_APP_ID").map(|app_id| FacebookOAuthConfig {
-            app_id,
-            app_secret: env_or("OAUTH_FACEBOOK_APP_SECRET", ""),
-        });
+        let oidc = match (
+            opt_env("OAUTH_OIDC_ISSUER_URL"),
+            opt_env("OAUTH_OIDC_CLIENT_ID"),
+        ) {
+            (Some(issuer_url), Some(client_id)) => Some(OidcOAuthConfig {
+                issuer_url,
+                client_id,
+                client_secret: env_or("OAUTH_OIDC_CLIENT_SECRET", ""),
+                display_name: opt_env("OAUTH_OIDC_DISPLAY_NAME").unwrap_or_else(|| "SSO".into()),
+            }),
+            (None, None) => None,
+            _ => {
+                anyhow::bail!("OAUTH_OIDC_ISSUER_URL and OAUTH_OIDC_CLIENT_ID must be set together")
+            }
+        };
 
         let otel_enabled = bool_env("OTEL_ENABLED", false);
 
@@ -498,11 +479,7 @@ impl Config {
                 max_login_attempts: u32_env("RATE_LIMIT_MAX_LOGIN_ATTEMPTS", 3),
                 cooldown_secs: u64_env("RATE_LIMIT_COOLDOWN_SECS", 3600),
             },
-            oauth: OAuthConfig {
-                google,
-                apple,
-                facebook,
-            },
+            oauth: OAuthConfig { oidc },
             passkey: PasskeyConfig {
                 enabled: bool_env("PASSKEYS_ENABLED", true),
                 rp_id: env_or("WEBAUTHN_RP_ID", "localhost"),
@@ -598,18 +575,6 @@ fn env_or(key: &str, default: &str) -> String {
 
 fn opt_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
-}
-
-fn csv_env(key: &str) -> Vec<String> {
-    opt_env(key)
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn bool_env(key: &str, default: bool) -> bool {

@@ -5,11 +5,11 @@ use kopuzer_proto::v1::auth_service_server::AuthService;
 use kopuzer_proto::v1::{
     AuthResponse, BeginOauthRequest, BeginOauthResponse, BeginPasskeyLoginRequest,
     BeginPasskeyRegistrationRequest, CompleteOauthRequest, DeletePasskeyRequest, DeviceInfo, Empty,
-    FinishPasskeyLoginRequest, FinishPasskeyRegistrationRequest, GetProfileRequest, LinkedIdentity,
-    ListDevicesRequest, ListDevicesResponse, ListPasskeysRequest, ListPasskeysResponse,
-    LoginWithPasswordRequest, LogoutRequest, OauthProvider, PasskeyChallengeResponse, PasskeyInfo,
-    RefreshTokenRequest, RegisterDeviceRequest, RegisterWithPasswordRequest, RevokeDeviceRequest,
-    UserProfile,
+    FinishPasskeyLoginRequest, FinishPasskeyRegistrationRequest, GetAuthProvidersRequest,
+    GetAuthProvidersResponse, GetProfileRequest, LinkedIdentity, ListDevicesRequest,
+    ListDevicesResponse, ListPasskeysRequest, ListPasskeysResponse, LoginWithPasswordRequest,
+    LogoutRequest, OauthProvider, PasskeyChallengeResponse, PasskeyInfo, RefreshTokenRequest,
+    RegisterDeviceRequest, RegisterWithPasswordRequest, RevokeDeviceRequest, UserProfile,
 };
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -95,6 +95,20 @@ impl AuthGrpc {
 
 #[tonic::async_trait]
 impl AuthService for AuthGrpc {
+    async fn get_auth_providers(
+        &self,
+        _request: Request<GetAuthProvidersRequest>,
+    ) -> Result<Response<GetAuthProvidersResponse>, Status> {
+        Ok(Response::new(GetAuthProvidersResponse {
+            oidc_display_name: self
+                .state
+                .oauth
+                .oidc_display_name()
+                .unwrap_or_default()
+                .to_string(),
+        }))
+    }
+
     #[tracing::instrument(skip(self, request))]
     async fn register_with_password(
         &self,
@@ -214,6 +228,7 @@ impl AuthService for AuthGrpc {
                 &state_token,
                 &req.code_challenge,
             )
+            .await
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
         self.state
@@ -262,15 +277,7 @@ impl AuthService for AuthGrpc {
         let info = match self
             .state
             .oauth
-            .verify(
-                provider,
-                &req.code,
-                &req.redirect_uri,
-                &req.code_verifier,
-                &req.id_token,
-                &req.access_token,
-                &req.display_name_hint,
-            )
+            .verify(provider, &req.code, &req.redirect_uri, &req.code_verifier)
             .await
         {
             Ok(info) => info,

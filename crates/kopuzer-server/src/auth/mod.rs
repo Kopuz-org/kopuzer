@@ -1,5 +1,5 @@
 //! Authentication primitives: Argon2id password hashing, JWT access tokens,
-//! opaque hashed refresh tokens, OAuth (Google, Apple, Facebook), and optional
+//! opaque hashed refresh tokens, OpenID Connect sign-in, and optional
 //! WebAuthn Passkeys.
 
 pub mod oauth;
