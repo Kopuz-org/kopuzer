@@ -31,7 +31,6 @@ flowchart LR
     Desktop["Kopuz Desktop"] -->|gRPC HTTP/2 :50051| Ingress["Ingress / Load Balancer (TLS)"]
     Mobile["Kopuz Mobile"] -->|gRPC HTTP/2 :50051| Ingress
     Browser["Web Player + gRPC-web (HTTP/1.1) :8080 / :50051"] --> Ingress
-    OAuthBrowser["OAuth Browser Callback"] -->|HTTPS :8080| Ingress
 
     Ingress --> Pod1["kopuzer Pod 1"]
     Ingress --> Pod2["kopuzer Pod N"]
@@ -58,7 +57,7 @@ Kopuzer exposes two listeners:
 | Port | Default Bind | Protocol | Purpose |
 | ---- | ------------ | -------- | ------- |
 | `50051` | `KOPUZER_GRPC_ADDR` | HTTP/2 gRPC + HTTP/1.1 gRPC-web | `AuthService`, `SyncService`, `BackupService`, `RemoteControlService`, `JamService`, `LockerService`, `FamilyService`, `MetadataService`, `LibraryService`, `PairingService`, `SocialService`, `ScrobbleService`, `StatsService`, `grpc.health.v1.Health`, `grpc.reflection.v1`, and gRPC-web browser access |
-| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/oauth/{provider}/callback` (GET + POST deep-link handoff to `kopuz://auth/callback`), `/s/playlists/{token}` (public playlist share handoff page), public `/recap/{token}` and `/recap/{token}.svg` share cards, `/api/v1/hosted/...` (JSON/HTTP music hosting API), and the web player static assets (`/`, `/app.js`, `/styles.css`, `/favicon.ico`) |
+| `8080` | `KOPUZER_HTTP_ADDR` | HTTP/1.1 | `/healthz`, `/readyz`, `/metrics` (when enabled), `/s/playlists/{token}` (public playlist share handoff page), public `/recap/{token}` and `/recap/{token}.svg` share cards, `/api/v1/hosted/...` (JSON/HTTP music hosting API), and the web player static assets (`/`, `/app.js`, `/styles.css`, `/favicon.ico`) |
 
 Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package kopuzer.v1`), compiled with pure-Rust `protox` so Kopuz clients and CI never require an external `protoc` binary.
 
@@ -66,7 +65,7 @@ Protobuf contracts live in the standalone `crates/kopuzer-proto` crate (`package
 
 | Service | RPCs | Streaming | Auth Required |
 | ------- | ---- | --------- | ------------- |
-| `AuthService` | `RegisterWithPassword`, `LoginWithPassword`, `BeginOauth`, `CompleteOauth`, `BeginPasskeyLogin`, `FinishPasskeyLogin`, `RefreshToken`, `Logout` | Unary | Public (rate-limited on login) |
+| `AuthService` | `GetAuthProviders`, `RegisterWithPassword`, `LoginWithPassword`, `BeginOauth`, `CompleteOauth`, `BeginPasskeyLogin`, `FinishPasskeyLogin`, `RefreshToken`, `Logout` | Unary | Public (rate-limited on login) |
 | `AuthService` | `BeginPasskeyRegistration`, `FinishPasskeyRegistration`, `ListPasskeys`, `DeletePasskey`, `GetProfile`, `RegisterDevice`, `ListDevices`, `RevokeDevice` | Unary | Bearer JWT |
 | `SyncService` | `PushOps`, `PullOps`, `PutSnapshot`, `GetSnapshot`, `PruneOps`, `GetSyncStats`, `WatchOps` | Server stream (`WatchOps`) | Bearer JWT |
 | `BackupService` | `UploadBackup`, `ListBackups`, `GetBackup`, `DeleteBackup` | Unary | Bearer JWT |
@@ -125,15 +124,13 @@ The server hosts a dependency-free browser client from the HTTP listener (`/`, `
 - **Single-use rotation:** `RefreshToken` atomically marks the presented token revoked (`UPDATE ... WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW() RETURNING ...`) and mints a fresh access + refresh pair.
 - **Device revocation:** `RevokeDevice` sets `devices.revoked_at`, revokes all active refresh tokens for `(user_id, device_id)` in a single transaction, and removes the device from Redis online presence.
 
-### 4.3 OAuth Providers & Cross-Service Email Matching
+### 4.3 OpenID Connect & Email Matching
 
-Supported providers: **Google**, **Apple**, and **Facebook**. Each provider is independently optional and activated by its environment variables.
+One OpenID Connect issuer can be configured with `OAUTH_OIDC_ISSUER_URL`, `OAUTH_OIDC_CLIENT_ID`, `OAUTH_OIDC_CLIENT_SECRET` (empty for a public client) and `OAUTH_OIDC_DISPLAY_NAME`. Clients call `GetAuthProviders` to learn whether it exists and what to call its button.
 
-| Provider | Supported Flows | Cryptographic Verification |
-| -------- | --------------- | -------------------------- |
-| Google | Auth code (+ PKCE) or native `id_token` | Fetches and caches Google JWKS (`1h` TTL, refreshes on `kid` miss), validates signature, `iss`, `aud` (primary + `extra_client_ids`), `exp` |
-| Apple | Auth code (`response_mode=form_post`, dynamic ES256 client secret JWT signed with `APPLE_PRIVATE_KEY_PEM`) or native `id_token` | Fetches and caches Apple JWKS, validates signature, `iss`, `aud`, `exp`; handles string or boolean `email_verified` |
-| Facebook | Auth code or native `access_token` | Validates token app ownership via `/debug_token` (`is_valid && app_id == OAUTH_FACEBOOK_APP_ID`), fetches `/v21.0/me` and verifies user ID match |
+Only the authorization-code flow with PKCE is supported. Endpoints come from `{OAUTH_OIDC_ISSUER_URL}/.well-known/openid-configuration`, and the ID token is checked against the issuer's JWKS (signature, `iss`, `aud`, `exp`; keys cached for `1h`).
+
+The issuer must allow two redirect URIs: `http://127.0.0.1:<any port>/callback` for Kopuz apps and `https://<host>/` for the web player.
 
 #### Cross-Service Email Linking Invariant
 
@@ -141,7 +138,7 @@ When `CompleteOauth` completes verification, `Database::resolve_or_link_oauth_us
 
 ```mermaid
 flowchart TD
-    Start["OAuth verified: (provider, sub, email, email_verified)"] --> LookupId{"(provider, sub) in user_identities?"}
+    Start["OIDC verified: (provider, sub, email, email_verified)"] --> LookupId{"(provider, sub) in user_identities?"}
     LookupId -->|Yes| ReturnExisting["Sign in existing user"]
     LookupId -->|No| HasEmail{"Normalized email matches users row?"}
     HasEmail -->|No| CreateNew["Create new user + user_identities row"]
@@ -150,7 +147,7 @@ flowchart TD
     BothVerified -->|No| Reject["Rollback & return FAILED_PRECONDITION\n(prevents unverified email takeover)"]
 ```
 
-This guarantees a user who originally registered with Google can later sign in with Apple or Facebook using the same verified email and land in the exact same account with all devices, sync history, and playlists intact, while blocking account takeover through unverified emails.
+This guarantees a user who registered with one method can later sign in with the other using the same verified email and land in the exact same account with all devices, sync history, and playlists intact, while blocking account takeover through unverified emails.
 
 ### 4.4 Optional Passkeys (WebAuthn / FIDO2)
 
@@ -532,7 +529,7 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | Table | Primary Key | Key Indexes / Constraints | Purpose |
 | ----- | ----------- | ------------------------- | ------- |
 | `users` | `id UUID` | Unique `LOWER(email)` | Core account profile, Argon2id `password_hash`, `email_verified` |
-| `user_identities` | `id UUID` | Unique `(provider, provider_subject)`, index `user_id` | Linked Google, Apple, Facebook OAuth identities |
+| `user_identities` | `id UUID` | Unique `(provider, provider_subject)`, index `user_id` | Linked OIDC identities |
 | `passkeys` | `id UUID` | Unique `credential_id`, index `user_id` | Serialized `webauthn-rs` credentials (`JSONB`) |
 | `devices` | `(user_id, id)` | Soft-delete via `revoked_at` | Registered Kopuz installs + E2EE public keys |
 | `refresh_tokens` | `id UUID` | Unique `token_hash`, index `user_id` | Rotating SHA-256 refresh tokens bound to device |
@@ -565,7 +562,7 @@ A background task spawned at server startup drains due rows when `SCROBBLE_RELAY
 | Key / Channel | Type | TTL | Purpose |
 | ------------- | ---- | --- | ------- |
 | `kopuzer:auth:login_fail:{ip}` | Counter (Lua) | `3600s` | Per-IP failed login attempt counter & cooldown |
-| `kopuzer:oauth:state:{state}` | String | `600s` | OAuth CSRF state binding (consumed via `GETDEL`) |
+| `kopuzer:oauth:state:{state}` | String | `600s` | OIDC CSRF state binding (consumed via `GETDEL`) |
 | `kopuzer:passkey:reg:{id}` | JSON String | `300s` | WebAuthn registration ceremony state |
 | `kopuzer:passkey:auth:{id}` | JSON String | `300s` | WebAuthn authentication ceremony state |
 | `kopuzer:online:{user_id}:{device_id}` | JSON String | `90s` | Online device presence + E2EE playback summary |

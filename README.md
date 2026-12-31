@@ -2,15 +2,15 @@
 
 Central Protobuf + gRPC hub for [Kopuz](https://github.com/Kopuz-org/kopuz): end-to-end encrypted cross-device sync, anywhere remote control (phone <-> desktop), Listen-Together Jam rooms, a personal music locker, family household accounts, a shared catalog metadata cache, opt-in social features, and an opt-in Last.fm / ListenBrainz scrobble relay.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural specification (wire contracts, auth & OAuth email-linking invariants, Redis rate limiter, E2EE sync model, Jam clock sync, schema, and telemetry).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural specification (wire contracts, auth & OIDC email-linking invariants, Redis rate limiter, E2EE sync model, Jam clock sync, schema, and telemetry).
 
 ## Features
 
 - **Protobuf + gRPC (`kopuzer-proto`):** Typed `tonic` + `prost` services compiled with pure-Rust `protox` (no system `protoc` needed), with gRPC reflection and standard gRPC health checks.
 - **Authentication:**
   - Email + password hashed with **Argon2id** (OWASP parameters, non-blocking worker pool).
-  - OAuth logins for **Google**, **Apple**, and **Facebook** (supporting both OAuth2 authorization code / PKCE and native mobile SDK `id_token` / `access_token`).
-  - **Cross-service email matching:** Automatically links Google, Apple, Facebook, and password logins into the same user account when both sides carry verified emails.
+  - Sign-in through any one **OpenID Connect** issuer such as Authentik or Keycloak (authorization code + PKCE).
+  - **Cross-service email matching:** Automatically links OIDC and password logins into the same user account when both sides carry verified emails.
   - **Optional Passkeys (WebAuthn / FIDO2):** Passwordless registration and sign-in backed by `webauthn-rs` and Redis challenges.
   - Short-lived JWT access tokens + single-use rotating refresh tokens stored hashed in PostgreSQL.
 - **Redis IP Rate Limiting:**
@@ -37,7 +37,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architectural spec
 
 ```bash
 cp .env.example .env
-# Edit JWT_SECRET and optional OAuth credentials in .env
+# Edit JWT_SECRET and optional OIDC settings in .env
 docker compose up -d
 ```
 
@@ -53,7 +53,7 @@ Endpoints:
 - Web player (open in a browser): `http://localhost:8080/`
 - Management console: `http://localhost:8080/admin`
 - gRPC: `localhost:50051`
-- HTTP health / OAuth callback / playlist shares / public recaps / hosted music API: `http://localhost:8080/healthz`, `/readyz`, `/oauth/{provider}/callback`, `/s/playlists/{token}`, `/recap/{token}`, `/recap/{token}.svg`, `/api/v1/hosted` (OpenAPI: `/api/v1/hosted/openapi.yaml`)
+- HTTP health / playlist shares / public recaps / hosted music API: `http://localhost:8080/healthz`, `/readyz`, `/s/playlists/{token}`, `/recap/{token}`, `/recap/{token}.svg`, `/api/v1/hosted` (OpenAPI: `/api/v1/hosted/openapi.yaml`)
 - Prometheus metrics (when enabled): `http://localhost:8080/metrics`
 - Grafana (with `--profile telemetry`): `http://localhost:3000` (`admin` / `admin`)
 

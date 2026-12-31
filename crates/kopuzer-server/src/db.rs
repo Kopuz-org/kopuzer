@@ -869,7 +869,7 @@ impl Database {
         Ok(rows)
     }
 
-    /// Resolve an OAuth sign-in across Google, Apple, and Facebook:
+    /// Resolve an OAuth sign-in from the OIDC issuer:
     /// 1. Existing `(provider, subject)` -> logs straight into that user.
     /// 2. Matching normalized email on an existing user -> auto-links ONLY when
     ///    both the incoming OAuth provider and existing account have verified
